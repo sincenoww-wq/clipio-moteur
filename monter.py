@@ -65,17 +65,31 @@ def legendes(job, imgs):
                 + " Pour youtube, la valeur est un objet {\"titre\": ..., \"description\": ...}.")
     parts = [{"text": consigne}] + [{"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(open(f, "rb").read()).decode()}} for f in imgs]
     corps = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"responseMimeType": "application/json", "temperature": .8}}).encode()
-    for modele in ("gemini-flash-latest", "gemini-flash-lite-latest", "gemini-2.5-flash"):
-        try:
-            r = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{modele}:generateContent",
-                                       data=corps, headers={"content-type": "application/json", "x-goog-api-key": GEM})
-            with urllib.request.urlopen(r, timeout=90) as rep:
-                txt = json.loads(rep.read())["candidates"][0]["content"]["parts"][0]["text"]
-            d = json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
-            if all(k in d for k in RESEAUX):
-                return d
-        except Exception as e:
-            print("Gemini", modele, e, file=sys.stderr)
+    import time
+    modeles = ["gemini-flash-latest", "gemini-flash-lite-latest"]
+    try:  # modèles réellement disponibles pour cette clé
+        r = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", headers={"x-goog-api-key": GEM})
+        with urllib.request.urlopen(r, timeout=30) as rep:
+            for m in json.loads(rep.read()).get("models", []):
+                n = m["name"].split("/")[-1]
+                if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n and not re.search(r"image|tts|audio|live", n) and n not in modeles:
+                    modeles.append(n)
+    except Exception as e:
+        print("Liste des modèles :", e, file=sys.stderr)
+    for essai in range(4):  # Google est parfois surchargé (503) : on réessaie en patientant
+        for modele in modeles[:5]:
+            try:
+                r = urllib.request.Request(f"https://generativelanguage.googleapis.com/v1beta/models/{modele}:generateContent",
+                                           data=corps, headers={"content-type": "application/json", "x-goog-api-key": GEM})
+                with urllib.request.urlopen(r, timeout=90) as rep:
+                    txt = json.loads(rep.read())["candidates"][0]["content"]["parts"][0]["text"]
+                d = json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
+                if all(k in d for k in RESEAUX):
+                    print("Légendes écrites par", modele)
+                    return d
+            except Exception as e:
+                print("Gemini", modele, e, file=sys.stderr)
+        time.sleep(10 * (essai + 1))
     return {k: job.get("contexte") or job["nom"] for k in RESEAUX}
 
 
