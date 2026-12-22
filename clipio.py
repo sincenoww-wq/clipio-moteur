@@ -247,6 +247,7 @@ Règles :
 Réponds uniquement en JSON :
 {{"sujet": "...", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
 "accroche": "4 à 6 mots en haut de l'écran", "phrases": ["..."], "images": ["..."],
+"recherches": ["pour chaque phrase, 1 à 3 mots-clés en anglais pour trouver une photo réelle (ex: octopus ocean)"],
 "description": "2 phrases engageantes pour la description", "hashtags": ["#shorts", "...5 à 8 hashtags"]}}"""
     s = gemini(consigne)
     if not s.get("phrases"):
@@ -254,6 +255,9 @@ Réponds uniquement en JSON :
     s["images"] = (s.get("images") or [])[:len(s["phrases"])]
     while len(s["images"]) < len(s["phrases"]):
         s["images"].append(niche["theme"][:80])
+    s["recherches"] = (s.get("recherches") or [])[:len(s["phrases"])]
+    while len(s["recherches"]) < len(s["phrases"]):
+        s["recherches"].append(" ".join(s["images"][len(s["recherches"])].split()[:3]))
     return s
 
 
@@ -298,19 +302,83 @@ def voix(phrases, voix_id, dossier):
     return morceaux, mots, t
 
 
-def image(prompt, f, graine):
-    q = urllib.parse.quote(prompt + ", cinematic vertical shot, ultra detailed, dramatic lighting, vibrant colors, no text, no watermark")
-    for essai in range(3):
+_IMG_GEMINI = {"ok": True}
+
+
+def image_gemini(prompt, f):
+    """Image générée par Gemini (si la clé y a droit gratuitement)."""
+    if not GEM or not _IMG_GEMINI["ok"]:
+        return False
+    import base64
+    for m in ("gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"):
         try:
-            url = f"https://image.pollinations.ai/prompt/{q}?width=1080&height=1920&nologo=true&seed={graine + essai}&model=flux"
-            b = http(url, timeout=120, brut=True)
+            d = http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+                     {"contents": [{"parts": [{"text": "Vertical 9:16 photo, no text: " + prompt}]}],
+                      "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}, {"x-goog-api-key": GEM}, timeout=120)
+            for part in d["candidates"][0]["content"]["parts"]:
+                if "inlineData" in part or "inline_data" in part:
+                    b = (part.get("inlineData") or part.get("inline_data"))["data"]
+                    open(f, "wb").write(base64.b64decode(b))
+                    return True
+        except Exception as e:
+            log("image Gemini", m, str(e)[:100])
+    _IMG_GEMINI["ok"] = False   # pas de quota gratuit : on n'insiste pas
+    return False
+
+
+def image_commons(mots, f, graine):
+    """Photo libre de droits sur Wikimedia Commons (gratuit, sans clé)."""
+    q = urllib.parse.urlencode({"action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
+                                "gsrsearch": f"{mots} filetype:bitmap -map -diagram -logo -flag -chart", "gsrlimit": 12,
+                                "prop": "imageinfo", "iiprop": "url|size", "iiurlwidth": 1200})
+    try:
+        d = http("https://commons.wikimedia.org/w/api.php?" + q, headers={"User-Agent": "ClipioBot/1.0 (contact via github)"}, timeout=40)
+        pages = [p for p in (d.get("query", {}).get("pages", {}) or {}).values() if p.get("imageinfo")]
+        pages = [p for p in pages if p["imageinfo"][0].get("width", 0) >= 600]
+        if not pages:
+            return False
+        random.Random(graine).shuffle(pages)
+        for p in pages[:3]:
+            url = p["imageinfo"][0].get("thumburl") or p["imageinfo"][0]["url"]
+            b = http(url, headers={"User-Agent": "ClipioBot/1.0 (contact via github)"}, timeout=60, brut=True)
             if len(b) > 15000:
                 open(f, "wb").write(b)
                 return True
-        except Exception as e:
-            log("image", str(e)[:120])
-            time.sleep(4 + essai * 4)
+    except Exception as e:
+        log("image Commons", str(e)[:120])
     return False
+
+
+def image_pexels(mots, f, graine):
+    cle = os.environ.get("PEXELS_KEY")
+    if not cle:
+        return False
+    try:
+        d = http("https://api.pexels.com/v1/search?" + urllib.parse.urlencode({"query": mots, "orientation": "portrait", "per_page": 10}),
+                 headers={"Authorization": cle}, timeout=40)
+        ph = d.get("photos") or []
+        if not ph:
+            return False
+        p = random.Random(graine).choice(ph)
+        open(f, "wb").write(http(p["src"]["large2x"], timeout=60, brut=True))
+        return True
+    except Exception as e:
+        log("image Pexels", str(e)[:120])
+        return False
+
+
+def image(prompt, mots, f, graine):
+    return image_pexels(mots, f, graine) or image_gemini(prompt, f) or image_commons(mots, f, graine) \
+        or image_commons(mots.split()[0] if mots else "nature", f, graine + 1)
+
+
+def largeur_hauteur(f):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", f],
+                         capture_output=True, text=True).stdout.strip().split(",")
+    try:
+        return int(out[0]) / int(out[1])
+    except Exception:
+        return 0.56
 
 
 def fabriquer_ia(niche, compte, planning, deja, vid):
@@ -321,7 +389,7 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     morceaux, mots, total = voix(s["phrases"], niche.get("voix") or "fr-FR-HenriNeural", d)
     graine = random.randint(1, 10 ** 6)
     with cf.ThreadPoolExecutor(3) as ex:
-        ok = list(ex.map(lambda a: image(a[1], f"{d}/i{a[0]}.jpg", graine + a[0] * 7), enumerate(s["images"])))
+        ok = list(ex.map(lambda a: image(a[1], s["recherches"][a[0]], f"{d}/i{a[0]}.jpg", graine + a[0] * 7), enumerate(s["images"])))
     # segments animés (lent travelling, sens alterné)
     segs = []
     for i, (fa, dd) in enumerate(morceaux):
@@ -331,7 +399,14 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
         out = f"{d}/s{i}.mp4"
         sens = ["(iw-ow)*t/%f" % dd, "(iw-ow)*(1-t/%f)" % dd][i % 2]
         vy = ["(ih-oh)/2", "(ih-oh)*t/%f" % dd][(i // 2) % 2]
-        if src:
+        if src and largeur_hauteur(src) > 0.8:
+            # photo horizontale : fond flou + photo entière qui glisse doucement
+            ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-filter_complex",
+                   "[0]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:2,eq=brightness=-0.18[bg];"
+                   f"[b]scale=1300:-2,crop=1080:ih:x='{sens}':y=0,eq=saturation=1.15:contrast=1.05[fg];"
+                   "[bg][fg]overlay=0:(H-h)/2-140,fps=30,format=yuv420p",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
+        elif src:
             ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-vf",
                    f"scale=1240:2204:force_original_aspect_ratio=increase,crop=1240:2204,crop=1080:1920:x='{sens}':y='{vy}',"
                    "eq=saturation=1.15:contrast=1.05,fps=30,format=yuv420p",
@@ -358,6 +433,7 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     desc = s.get("description", "")
     if niche.get("cta"):
         desc += "\n\n" + niche["cta"]
+    desc += "\n\nImages : Wikimedia Commons / Pexels (licences libres)."
     connecte = bool((planning.comptes.get(compte) or {}).get("token"))
     maj("c_videos", vid, type="ia", niche=niche["id"], titre=s.get("titre", s.get("sujet", ""))[:100],
         description=desc, hashtags=tags, script=json.dumps(s, ensure_ascii=False), compte=compte, plateforme="youtube",
