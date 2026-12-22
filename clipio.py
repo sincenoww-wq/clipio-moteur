@@ -388,8 +388,12 @@ def image_pexels(mots, f, graine):
 
 
 def image(prompt, mots, f, graine):
-    return image_pexels(mots, f, graine) or image_gemini(prompt, f) or image_commons(mots, f, graine) \
-        or image_commons(mots.split()[0] if mots else "nature", f, graine + 1)
+    # Pexels (photos réelles, gratuit avec une clé) puis Gemini ; sinon fond animé (plus propre qu'une photo hors sujet)
+    return image_pexels(mots, f, graine) or image_gemini(prompt, f)
+
+
+PALETTES = [("0x0b1d3a", "0x6a1b9a"), ("0x081c15", "0x1b4332"), ("0x2b0b3f", "0xd6336c"), ("0x0d1b2a", "0x1b6ca8"),
+            ("0x3a0ca3", "0x4361ee"), ("0x1a1a1a", "0xb5179e"), ("0x03071e", "0x9d0208"), ("0x10002b", "0x5a189a")]
 
 
 def largeur_hauteur(f):
@@ -422,6 +426,8 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
         out = f"{d}/s{i}.mp4"
         sens = ["(iw-ow)*t/%f" % dd, "(iw-ow)*(1-t/%f)" % dd][i % 2]
         vy = ["(ih-oh)/2", "(ih-oh)*t/%f" % dd][(i // 2) % 2]
+        if src and not ok[i]:
+            src = None  # pas de photo pour cette phrase : fond animé
         if src and largeur_hauteur(src) > 0.8:
             # photo horizontale : fond flou + photo entière qui glisse doucement
             ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-filter_complex",
@@ -435,7 +441,13 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
                    "eq=saturation=1.15:contrast=1.05,fps=30,format=yuv420p",
                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
         else:
-            ffmpeg("-f", "lavfi", "-t", f"{dd:.3f}", "-i", "color=c=0x101418:s=1080x1920:r=30", "-c:v", "libx264", "-preset", "veryfast", out)
+            c0, c1 = PALETTES[(hash(niche["id"]) + i) % len(PALETTES)]
+            try:
+                ffmpeg("-f", "lavfi", "-t", f"{dd:.3f}", "-i",
+                       f"gradients=s=1080x1920:c0={c0}:c1={c1}:x0=0:y0=0:x1=1080:y1=1920:speed=0.012:r=30",
+                       "-vf", "noise=alls=6:allf=t,vignette=PI/4,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", out)
+            except Exception:
+                ffmpeg("-f", "lavfi", "-t", f"{dd:.3f}", "-i", f"color=c={c0}:s=1080x1920:r=30", "-c:v", "libx264", "-preset", "veryfast", out)
         segs.append(out)
     open(f"{d}/l.txt", "w").write("".join(f"file '{x}'\n" for x in segs))
     # voix assemblée avec une petite pause entre les phrases
@@ -456,7 +468,8 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     desc = s.get("description", "")
     if niche.get("cta"):
         desc += "\n\n" + niche["cta"]
-    desc += "\n\nImages : Wikimedia Commons / Pexels (licences libres)."
+    if any(ok) and os.environ.get("PEXELS_KEY"):
+        desc += "\n\nPhotos : Pexels."
     connecte = bool((planning.comptes.get(compte) or {}).get("token"))
     maj("c_videos", vid, type="ia", niche=niche["id"], titre=s.get("titre", s.get("sujet", ""))[:100],
         description=desc, hashtags=tags, script=json.dumps(s, ensure_ascii=False), compte=compte, plateforme="youtube",
