@@ -200,7 +200,7 @@ def sous_titres(mots, chemin, accroche="", couleur="&H0000E5FF&", par=3, bas=Fal
     """mots = [(debut, fin, mot)] -> fichier .ass : 3 mots à la fois, le mot prononcé en couleur et grossi."""
     y = 1500 if bas else 1180
     lignes = [
-        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "",
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 0", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Mot,{FONT},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,7,3,5,60,60,0,1",
@@ -208,8 +208,20 @@ def sous_titres(mots, chemin, accroche="", couleur="&H0000E5FF&", par=3, bas=Fal
         "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
     if accroche:
-        lignes.append(f"Dialogue: 1,{ass_temps(0)},{ass_temps(2.8)},Accroche,,0,0,0,,{{\\fad(120,200)}}{ass_echap(accroche.upper())}")
-    groupes = [mots[i:i + par] for i in range(0, len(mots), par)]
+        acc = ass_echap(accroche.upper())
+        if len(acc) > 22:  # coupe en deux lignes équilibrées
+            ws = acc.split()
+            best = min(range(1, len(ws)), key=lambda k: abs(len(" ".join(ws[:k])) - len(" ".join(ws[k:])))) if len(ws) > 1 else 1
+            acc = " ".join(ws[:best]) + "\\N" + " ".join(ws[best:])
+        lignes.append(f"Dialogue: 1,{ass_temps(0)},{ass_temps(2.8)},Accroche,,0,0,0,,{{\\fad(120,200)}}{acc}")
+    groupes, g = [], []
+    for w in mots:  # 3 mots max et ~16 caractères par ligne pour ne jamais déborder
+        if g and (len(g) >= par or sum(len(x[2]) + 1 for x in g) + len(w[2]) > 16):
+            groupes.append(g)
+            g = []
+        g.append(w)
+    if g:
+        groupes.append(g)
     for g in groupes:
         for k, (d, f, _) in enumerate(g):
             fin = g[k + 1][0] if k + 1 < len(g) else max(f, d + 0.25)
@@ -310,7 +322,7 @@ def image_gemini(prompt, f):
     if not GEM or not _IMG_GEMINI["ok"]:
         return False
     import base64
-    for m in ("gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"):
+    for m in ("gemini-2.5-flash-image",):
         try:
             d = http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
                      {"contents": [{"parts": [{"text": "Vertical 9:16 photo, no text: " + prompt}]}],
@@ -330,7 +342,7 @@ def image_commons(mots, f, graine):
     """Photo libre de droits sur Wikimedia Commons (gratuit, sans clé)."""
     q = urllib.parse.urlencode({"action": "query", "format": "json", "generator": "search", "gsrnamespace": 6,
                                 "gsrsearch": f"{mots} filetype:bitmap -map -diagram -logo -flag -chart", "gsrlimit": 12,
-                                "prop": "imageinfo", "iiprop": "url|size", "iiurlwidth": 1200})
+                                "prop": "imageinfo", "iiprop": "url|size", "iiurlwidth": 1280})
     try:
         d = http("https://commons.wikimedia.org/w/api.php?" + q, headers={"User-Agent": "ClipioBot/1.0 (contact via github)"}, timeout=40)
         pages = [p for p in (d.get("query", {}).get("pages", {}) or {}).values() if p.get("imageinfo")]
@@ -340,7 +352,15 @@ def image_commons(mots, f, graine):
         random.Random(graine).shuffle(pages)
         for p in pages[:3]:
             url = p["imageinfo"][0].get("thumburl") or p["imageinfo"][0]["url"]
-            b = http(url, headers={"User-Agent": "ClipioBot/1.0 (contact via github)"}, timeout=60, brut=True)
+            b = b""
+            for essai in range(3):
+                try:
+                    b = http(url, headers={"User-Agent": "ClipioBot/1.0 (https://github.com/sincenoww-wq/clipio-moteur)"}, timeout=60, brut=True)
+                    break
+                except Exception as e:
+                    if "429" not in str(e):
+                        raise
+                    time.sleep(6 * (essai + 1))
             if len(b) > 15000:
                 open(f, "wb").write(b)
                 return True
@@ -388,8 +408,11 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     log(f"  script : {s.get('titre')}")
     morceaux, mots, total = voix(s["phrases"], niche.get("voix") or "fr-FR-HenriNeural", d)
     graine = random.randint(1, 10 ** 6)
-    with cf.ThreadPoolExecutor(3) as ex:
-        ok = list(ex.map(lambda a: image(a[1], s["recherches"][a[0]], f"{d}/i{a[0]}.jpg", graine + a[0] * 7), enumerate(s["images"])))
+    ok = []
+    for k, pr in enumerate(s["images"]):  # une par une : les banques d'images limitent les rafales
+        ok.append(image(pr, s["recherches"][k], f"{d}/i{k}.jpg", graine + k * 7))
+        time.sleep(1.5)
+    log(f"  images : {sum(ok)}/{len(ok)}")
     # segments animés (lent travelling, sens alterné)
     segs = []
     for i, (fa, dd) in enumerate(morceaux):
