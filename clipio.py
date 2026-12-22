@@ -1,0 +1,632 @@
+"""Clipio 3 — moteur cloud (GitHub Actions).
+
+Chaque tour : 1) fabrique les vidéos IA du jour  2) découpe les sources des campagnes
+3) publie sur YouTube ce qui est prévu  4) met à jour les vues.
+"""
+import concurrent.futures as cf
+import datetime as dt
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+W = os.environ["WORKER_URL"].rstrip("/")
+TOK = os.environ["SYNC_TOKEN"]
+GEM = os.environ.get("GEMINI_KEY", "")
+REPO = os.environ["GH_REPO"]
+EVENT = os.environ.get("EVENT", "")
+try:
+    PAYLOAD = json.loads(os.environ.get("PAYLOAD") or "{}") or {}
+except Exception:
+    PAYLOAD = {}
+PARIS = ZoneInfo("Europe/Paris")
+DEBUT = time.time()
+BUDGET = 55 * 60          # au-delà, on ne lance plus de nouvelle fabrication
+FONT = "DejaVu Sans"
+UA = {"User-Agent": "Mozilla/5.0 Clipio"}
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def temps_restant():
+    return BUDGET - (time.time() - DEBUT)
+
+
+# ---------------------------------------------------------------- réseau
+def http(url, data=None, headers=None, timeout=60, brut=False):
+    h = dict(UA)
+    h.update(headers or {})
+    if data is not None and not isinstance(data, bytes):
+        data = json.dumps(data).encode()
+        h.setdefault("content-type", "application/json")
+    r = urllib.request.Request(url, data=data, headers=h)
+    with urllib.request.urlopen(r, timeout=timeout) as rep:
+        b = rep.read()
+    return b if brut else json.loads(b or b"{}")
+
+
+def api(chemin, data=None):
+    return http(W + chemin, data, {"Authorization": f"Bearer {TOK}"}, timeout=60)
+
+
+def maj(table, id_, **champs):
+    try:
+        api("/api/r/maj", {"lignes": [{"table": table, "id": id_, "champs": champs}]})
+    except Exception as e:
+        log("maj", table, id_, e)
+
+
+def run(*args, **kw):
+    r = subprocess.run(list(args), capture_output=True, text=True, **kw)
+    if r.returncode:
+        raise RuntimeError(f"{args[0]} : {r.stderr[-600:]}")
+    return r.stdout
+
+
+def ffmpeg(*a):
+    run("ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *a)
+
+
+def duree(f):
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f],
+                         capture_output=True, text=True).stdout.strip()
+    try:
+        return float(out)
+    except ValueError:
+        return 0.0
+
+
+# ---------------------------------------------------------------- Gemini
+_MODELES = []
+
+
+def modeles():
+    if _MODELES:
+        return _MODELES
+    _MODELES.extend(["gemini-flash-latest", "gemini-flash-lite-latest"])
+    try:
+        d = http("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", headers={"x-goog-api-key": GEM})
+        for m in d.get("models", []):
+            n = m["name"].split("/")[-1]
+            if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n \
+                    and not re.search(r"image|tts|audio|live|thinking", n) and n not in _MODELES:
+                _MODELES.append(n)
+    except Exception as e:
+        log("Liste des modèles :", e)
+    return _MODELES
+
+
+def gemini(consigne, temperature=0.9):
+    if not GEM:
+        raise RuntimeError("Clé Gemini manquante (secret GEMINI_KEY)")
+    corps = {"contents": [{"parts": [{"text": consigne}]}],
+             "generationConfig": {"responseMimeType": "application/json", "temperature": temperature}}
+    for essai in range(4):
+        for m in modeles()[:5]:
+            try:
+                d = http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", corps,
+                         {"x-goog-api-key": GEM}, timeout=120)
+                txt = d["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
+            except Exception as e:
+                log("Gemini", m, str(e)[:160])
+        time.sleep(8 * (essai + 1))
+    raise RuntimeError("Gemini indisponible")
+
+
+# ---------------------------------------------------------------- planning
+class Planning:
+    """Répartit les publications sur les créneaux de chaque compte (heure de Paris)."""
+
+    def __init__(self, plan):
+        self.heures = json.loads(plan["reglages"].get("heures") or '["08:30","12:15","17:45","19:30","21:15"]')
+        self.comptes = {c["id"]: c for c in plan["comptes"]}
+        self.pris = {}
+        for p in plan.get("prevus", []):
+            if p.get("prevu"):
+                self.pris.setdefault(p["compte"], set()).add(p["prevu"][:16])
+
+    def creneau(self, compte):
+        c = self.comptes.get(compte) or {}
+        quota = int(c.get("quota") or 6)
+        maint = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
+        pris = self.pris.setdefault(compte, set())
+        alea = random.Random(compte).randint(-12, 12)  # chaque chaîne publie à des minutes différentes
+        for j in range(0, 21):
+            jour = (dt.datetime.now(PARIS) + dt.timedelta(days=j)).date()
+            deja = sum(1 for x in pris if self._jour(x) == jour)
+            if deja >= min(quota, len(self.heures)):
+                continue
+            for h in self.heures:
+                hh, mm = map(int, h.split(":"))
+                loc = dt.datetime(jour.year, jour.month, jour.day, hh, mm, tzinfo=PARIS) + dt.timedelta(minutes=alea)
+                utc = loc.astimezone(dt.timezone.utc)
+                cle = utc.strftime("%Y-%m-%dT%H:%M")
+                if utc < maint or cle in pris:
+                    continue
+                pris.add(cle)
+                return utc.strftime("%Y-%m-%dT%H:%M:00.000Z")
+        return None
+
+    @staticmethod
+    def _jour(cle):
+        try:
+            return dt.datetime.strptime(cle, "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc).astimezone(PARIS).date()
+        except Exception:
+            return None
+
+    def choisir(self, comptes):
+        """Le compte de la liste qui a le moins de vidéos prévues."""
+        ok = [c for c in comptes if c in self.comptes]
+        if not ok:
+            return None
+        return min(ok, key=lambda c: (len(self.pris.get(c, ())), random.random()))
+
+
+# ---------------------------------------------------------------- publication (release GitHub)
+def release_jour():
+    tag = "jour-" + dt.date.today().strftime("%Y%m%d")
+    if subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode:
+        subprocess.run(["gh", "release", "create", tag, "--title", f"Vidéos du {dt.date.today():%d/%m/%Y}",
+                        "--notes", "Clipio", "--prerelease"], capture_output=True)
+    return tag
+
+
+def envoyer(fichiers):
+    tag = release_jour()
+    run("gh", "release", "upload", tag, *fichiers, "--clobber")
+    return f"https://github.com/{REPO}/releases/download/{tag}/"
+
+
+# ---------------------------------------------------------------- sous-titres dynamiques (ASS)
+def ass_temps(s):
+    s = max(0, s)
+    return f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:05.2f}"
+
+
+def ass_echap(t):
+    return t.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def sous_titres(mots, chemin, accroche="", couleur="&H0000E5FF&", par=3, bas=False):
+    """mots = [(debut, fin, mot)] -> fichier .ass : 3 mots à la fois, le mot prononcé en couleur et grossi."""
+    y = 1500 if bas else 1180
+    lignes = [
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Mot,{FONT},86,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,7,3,5,60,60,0,1",
+        f"Style: Accroche,{FONT},64,&H00000000,&H00000000,&H0000E5FF,&H0000E5FF,-1,0,0,0,100,100,0,0,3,18,0,8,70,70,190,1",
+        "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    if accroche:
+        lignes.append(f"Dialogue: 1,{ass_temps(0)},{ass_temps(2.8)},Accroche,,0,0,0,,{{\\fad(120,200)}}{ass_echap(accroche.upper())}")
+    groupes = [mots[i:i + par] for i in range(0, len(mots), par)]
+    for g in groupes:
+        for k, (d, f, _) in enumerate(g):
+            fin = g[k + 1][0] if k + 1 < len(g) else max(f, d + 0.25)
+            txt = []
+            for j, (_, _, m) in enumerate(g):
+                m = ass_echap(m.upper())
+                txt.append(f"{{\\c{couleur}\\fscx118\\fscy118}}{m}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}" if j == k else m)
+            pop = "{\\t(0,90,\\fscx104\\fscy104)}" if k == 0 else ""
+            lignes.append(f"Dialogue: 0,{ass_temps(d)},{ass_temps(fin)},Mot,,0,0,0,,{{\\pos(540,{y})}}{pop}{' '.join(txt)}")
+    open(chemin, "w", encoding="utf-8").write("\n".join(lignes) + "\n")
+
+
+# ---------------------------------------------------------------- vidéo IA
+STYLES = {
+    "faits": "un top de faits insolites et vérifiables, chaque phrase apporte une info surprenante",
+    "histoire": "une mini-histoire vraie racontée comme un thriller, avec du suspense jusqu'à la chute",
+    "rappel": "un rappel calme, inspirant et bienveillant qui touche le cœur",
+    "explication": "une explication claire et neutre, comme un prof génial qui simplifie",
+}
+
+
+def script_ia(niche, deja):
+    consigne = f"""Tu écris des vidéos verticales courtes (YouTube Shorts / TikTok) en {('français' if niche.get('langue', 'fr') == 'fr' else niche['langue'])} qui font des millions de vues.
+Thème de la chaîne : {niche['theme']}
+Format : {STYLES.get(niche.get('style'), STYLES['faits'])}.
+Sujets déjà traités (n'en reprends aucun) : {'; '.join(deja[:40]) or 'aucun'}.
+
+Règles :
+- 1re phrase = accroche choc qui donne envie de rester (question, chiffre fou, promesse).
+- 8 à 10 phrases courtes, 110 à 140 mots au total (environ 45 secondes à l'oral), ton oral et vivant, tutoiement.
+- Dernière phrase = appel à s'abonner ou à commenter, naturel.
+- Aucune information inventée, aucune citation inventée, rien de choquant ni de trompeur.
+- Pour chaque phrase, un prompt d'image en anglais très visuel (sujet, décor, lumière), sans texte dans l'image, sans personne célèbre réelle.
+
+Réponds uniquement en JSON :
+{{"sujet": "...", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
+"accroche": "4 à 6 mots en haut de l'écran", "phrases": ["..."], "images": ["..."],
+"description": "2 phrases engageantes pour la description", "hashtags": ["#shorts", "...5 à 8 hashtags"]}}"""
+    s = gemini(consigne)
+    if not s.get("phrases"):
+        raise RuntimeError("Script vide")
+    s["images"] = (s.get("images") or [])[:len(s["phrases"])]
+    while len(s["images"]) < len(s["phrases"]):
+        s["images"].append(niche["theme"][:80])
+    return s
+
+
+async def _voix_phrase(texte, voix, fichier):
+    import edge_tts
+    try:
+        com = edge_tts.Communicate(texte, voix, rate="+8%", boundary="WordBoundary")
+    except TypeError:
+        com = edge_tts.Communicate(texte, voix, rate="+8%")
+    mots = []
+    with open(fichier, "wb") as f:
+        async for c in com.stream():
+            if c["type"] == "audio":
+                f.write(c["data"])
+            elif c["type"] == "WordBoundary":
+                mots.append((c["offset"] / 1e7, (c["offset"] + c["duration"]) / 1e7, c["text"]))
+    return mots
+
+
+def voix(phrases, voix_id, dossier):
+    import asyncio
+    morceaux, mots, t = [], [], 0.0
+    for i, p in enumerate(phrases):
+        f = f"{dossier}/v{i}.mp3"
+        m = []
+        for essai in range(3):
+            try:
+                m = asyncio.run(_voix_phrase(p, voix_id, f))
+                break
+            except Exception as e:
+                log("voix", e)
+                time.sleep(3)
+        d = duree(f)
+        if d <= 0:
+            raise RuntimeError("Synthèse vocale impossible")
+        if not m:  # pas de minutage : on répartit les mots sur la durée
+            ws = p.split()
+            m = [(k * d / len(ws), (k + 1) * d / len(ws), w) for k, w in enumerate(ws)]
+        mots += [(a + t, b + t, w) for a, b, w in m]
+        morceaux.append((f, d + 0.18))
+        t += d + 0.18
+    return morceaux, mots, t
+
+
+def image(prompt, f, graine):
+    q = urllib.parse.quote(prompt + ", cinematic vertical shot, ultra detailed, dramatic lighting, vibrant colors, no text, no watermark")
+    for essai in range(3):
+        try:
+            url = f"https://image.pollinations.ai/prompt/{q}?width=1080&height=1920&nologo=true&seed={graine + essai}&model=flux"
+            b = http(url, timeout=120, brut=True)
+            if len(b) > 15000:
+                open(f, "wb").write(b)
+                return True
+        except Exception as e:
+            log("image", str(e)[:120])
+            time.sleep(4 + essai * 4)
+    return False
+
+
+def fabriquer_ia(niche, compte, planning, deja, vid):
+    d = f"/tmp/{vid}"
+    os.makedirs(d, exist_ok=True)
+    s = script_ia(niche, deja)
+    log(f"  script : {s.get('titre')}")
+    morceaux, mots, total = voix(s["phrases"], niche.get("voix") or "fr-FR-HenriNeural", d)
+    graine = random.randint(1, 10 ** 6)
+    with cf.ThreadPoolExecutor(3) as ex:
+        ok = list(ex.map(lambda a: image(a[1], f"{d}/i{a[0]}.jpg", graine + a[0] * 7), enumerate(s["images"])))
+    # segments animés (lent travelling, sens alterné)
+    segs = []
+    for i, (fa, dd) in enumerate(morceaux):
+        src = f"{d}/i{i}.jpg" if ok[i] else None
+        if not src:
+            src = next((f"{d}/i{k}.jpg" for k in range(len(ok)) if ok[k]), None)
+        out = f"{d}/s{i}.mp4"
+        sens = ["(iw-ow)*t/%f" % dd, "(iw-ow)*(1-t/%f)" % dd][i % 2]
+        vy = ["(ih-oh)/2", "(ih-oh)*t/%f" % dd][(i // 2) % 2]
+        if src:
+            ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-vf",
+                   f"scale=1240:2204:force_original_aspect_ratio=increase,crop=1240:2204,crop=1080:1920:x='{sens}':y='{vy}',"
+                   "eq=saturation=1.15:contrast=1.05,fps=30,format=yuv420p",
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
+        else:
+            ffmpeg("-f", "lavfi", "-t", f"{dd:.3f}", "-i", "color=c=0x101418:s=1080x1920:r=30", "-c:v", "libx264", "-preset", "veryfast", out)
+        segs.append(out)
+    open(f"{d}/l.txt", "w").write("".join(f"file '{x}'\n" for x in segs))
+    # voix assemblée avec une petite pause entre les phrases
+    ent = []
+    for fa, dd in morceaux:
+        ent += ["-i", fa]
+    filtre = "".join(f"[{k}:a]apad=pad_dur=0.18[a{k}];" for k in range(len(morceaux))) + \
+        "".join(f"[a{k}]" for k in range(len(morceaux))) + f"concat=n={len(morceaux)}:v=0:a=1,loudnorm=I=-14:TP=-1.5[a]"
+    ffmpeg(*ent, "-filter_complex", filtre, "-map", "[a]", "-ar", "44100", f"{d}/voix.m4a")
+    sous_titres(mots, f"{d}/st.ass", s.get("accroche", ""))
+    sortie = f"{d}/{vid}.mp4"
+    ffmpeg("-f", "concat", "-safe", "0", "-i", f"{d}/l.txt", "-i", f"{d}/voix.m4a",
+           "-vf", f"ass={d}/st.ass:fontsdir=/usr/share/fonts", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+           "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart", sortie)
+    ffmpeg("-ss", "1.2", "-i", sortie, "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "4", f"{d}/{vid}.jpg")
+    base = envoyer([sortie, f"{d}/{vid}.jpg"])
+    tags = " ".join(h if h.startswith("#") else "#" + h for h in s.get("hashtags", []))
+    desc = s.get("description", "")
+    if niche.get("cta"):
+        desc += "\n\n" + niche["cta"]
+    connecte = bool((planning.comptes.get(compte) or {}).get("token"))
+    maj("c_videos", vid, type="ia", niche=niche["id"], titre=s.get("titre", s.get("sujet", ""))[:100],
+        description=desc, hashtags=tags, script=json.dumps(s, ensure_ascii=False), compte=compte, plateforme="youtube",
+        video_url=base + f"{vid}.mp4", mini_url=base + f"{vid}.jpg", duree=round(duree(sortie), 1),
+        statut="pret" if connecte else "manuel", prevu=planning.creneau(compte) if connecte else None, erreur=None,
+        cree=dt.datetime.now(dt.timezone.utc).isoformat())
+    subprocess.run(["rm", "-rf", d])
+    return s.get("titre")
+
+
+# ---------------------------------------------------------------- découpe des campagnes
+def telecharger_source(src, d):
+    f = f"{d}/src.mp4"
+    if src.get("fichier"):
+        run("gh", "release", "download", src["fichier"], "-p", "src.mp4", "-D", d, "--clobber")
+        return f
+    run("yt-dlp", "-q", "--no-playlist", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "--merge-output-format", "mp4", "-o", f, src["lien"], timeout=1500)
+    return f
+
+
+def transcrire(f):
+    from faster_whisper import WhisperModel
+    m = WhisperModel("base", device="cpu", compute_type="int8")
+    segs, info = m.transcribe(f, word_timestamps=True, vad_filter=True)
+    segs = list(segs)
+    mots = [(w.start, w.end, w.word.strip()) for s in segs for w in (s.words or []) if w.word.strip()]
+    return segs, mots, info.language
+
+
+def moments(segs, total, nb, campagne):
+    texte = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text.strip()}" for s in segs)[:60000]
+    if texte and GEM:
+        try:
+            r = gemini(f"""Voici la transcription horodatée d'une vidéo (durée {total:.0f} s) pour la campagne « {campagne.get('nom', '')} ».
+Choisis les {nb} meilleurs moments viraux pour des Shorts : chacun doit être compréhensible seul, commencer fort et durer entre 20 et 55 secondes.
+{texte}
+Réponds uniquement en JSON : [{{"debut": secondes, "fin": secondes, "titre": "titre YouTube 70 caractères max avec 1 emoji", "accroche": "4 à 6 mots choc", "description": "1 phrase"}}]""", 0.6)
+            if isinstance(r, dict):
+                r = r.get("moments") or r.get("clips") or []
+            out = []
+            for m in r:
+                a, b = float(m["debut"]), float(m["fin"])
+                b = min(b, a + 55, total)
+                if b - a >= 12:
+                    out.append(dict(m, debut=a, fin=b))
+            if out:
+                return out[:nb]
+        except Exception as e:
+            log("moments IA", e)
+    pas = max(total / (nb + 1), 30)
+    return [{"debut": min(i * pas + 5, max(total - 50, 0)), "fin": min(i * pas + 50, total),
+             "titre": campagne.get("nom", "Clip"), "accroche": "", "description": ""} for i in range(nb)]
+
+
+def decouper(src, plan, planning):
+    camp = next((c for c in plan["campagnes"] if c["id"] == src.get("campagne")), {"id": src.get("campagne") or "", "nom": "Clips", "comptes": "[]"})
+    maj("c_sources", src["id"], statut="en_cours", message="Téléchargement…")
+    d = f"/tmp/src-{src['id']}"
+    os.makedirs(d, exist_ok=True)
+    try:
+        f = telecharger_source(src, d)
+    except Exception as e:
+        return maj("c_sources", src["id"], statut="erreur",
+                   message="Téléchargement refusé (YouTube bloque souvent les serveurs) : envoie plutôt le fichier." if src.get("lien") else str(e)[:200])
+    total = min(duree(f), 40 * 60)
+    maj("c_sources", src["id"], message="Transcription…")
+    try:
+        segs, mots, langue = transcrire(f)
+    except Exception as e:
+        log("transcription", e)
+        segs, mots = [], []
+    ms = moments(segs, total, int(src.get("nb") or 5), camp)
+    comptes = json.loads(camp.get("comptes") or "[]")
+    vf = ("split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=26:2,eq=brightness=-0.1[f];"
+          "[b]scale=1080:-2[v];[f][v]overlay=(W-w)/2:(H-h)/2-80,fps=30,format=yuv420p")
+    faits = 0
+    for k, m in enumerate(ms):
+        if temps_restant() < 120:
+            break
+        vid = f"c{src['id'][:5]}{k}{random.randint(10, 99)}"
+        a, b = m["debut"], m["fin"]
+        mm = [(x - a, y - a, w) for x, y, w in mots if x >= a and y <= b]
+        sous_titres(mm, f"{d}/{vid}.ass", m.get("accroche", ""), bas=True)
+        out = f"{d}/{vid}.mp4"
+        try:
+            ffmpeg("-ss", f"{a:.2f}", "-t", f"{b - a:.2f}", "-i", f, "-filter_complex",
+                   vf + f",ass={d}/{vid}.ass:fontsdir=/usr/share/fonts", "-c:v", "libx264", "-preset", "veryfast",
+                   "-crf", "21", "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-movflags", "+faststart", out)
+            ffmpeg("-ss", "1", "-i", out, "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "4", f"{d}/{vid}.jpg")
+            base = envoyer([out, f"{d}/{vid}.jpg"])
+        except Exception as e:
+            log("clip", e)
+            continue
+        compte = planning.choisir(comptes)
+        connecte = bool(compte and (planning.comptes.get(compte) or {}).get("token"))
+        desc = (m.get("description") or "") + ("\n\n" + camp["consigne"] if camp.get("consigne") else "") + \
+            ("\n" + camp["mentions"] if camp.get("mentions") else "")
+        titre = (m.get("titre") or camp.get("nom", ""))[:95]
+        maj("c_videos", vid, type="clip", campagne=camp["id"], source=src["id"], titre=titre, description=desc,
+            hashtags=camp.get("hashtags", "") or "#shorts", compte=compte, plateforme="youtube",
+            video_url=base + f"{vid}.mp4", mini_url=base + f"{vid}.jpg", duree=round(b - a, 1),
+            statut="pret" if connecte else "manuel", prevu=planning.creneau(compte) if connecte else None,
+            cree=dt.datetime.now(dt.timezone.utc).isoformat())
+        faits += 1
+    maj("c_sources", src["id"], statut="fait" if faits else "erreur", message=f"{faits} clip(s) créé(s)" if faits else "Aucun clip créé")
+    subprocess.run(["rm", "-rf", d])
+
+
+# ---------------------------------------------------------------- YouTube
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube.readonly"]
+
+
+def youtube(compte):
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    info = json.loads(compte["token"])
+    cr = Credentials.from_authorized_user_info(info, info.get("scopes") or SCOPES)
+    if not cr.valid:
+        cr.refresh(Request())
+    return build("youtube", "v3", credentials=cr, cache_discovery=False)
+
+
+def publier(plan):
+    from googleapiclient.http import MediaFileUpload
+    from googleapiclient.errors import HttpError
+    comptes = {c["id"]: c for c in plan["comptes"]}
+    auj = dt.date.today().isoformat()
+    clients = {}
+    for v in plan["a_publier"]:
+        c = comptes.get(v.get("compte"))
+        if not c or not c.get("token") or c.get("sature") == auj:
+            continue
+        if c.get("jour") != auj:
+            c["jour"], c["faits"] = auj, 0
+        if int(c.get("faits") or 0) >= int(c.get("quota") or 6):
+            continue
+        f = f"/tmp/pub-{v['id']}.mp4"
+        try:
+            open(f, "wb").write(http(v["video_url"], timeout=300, brut=True))
+            yt = clients.get(c["id"]) or youtube(c)
+            clients[c["id"]] = yt
+            titre = v["titre"] or "Short"
+            if "#shorts" not in titre.lower() and len(titre) < 90:
+                titre += " #Shorts"
+            tags = [t.strip("#") for t in (v.get("hashtags") or "").split() if t.startswith("#")][:12]
+            corps = {"snippet": {"title": titre[:100], "description": ((v.get("description") or "") + "\n\n" + (v.get("hashtags") or "")).strip()[:4900],
+                                 "tags": tags, "categoryId": "24", "defaultLanguage": "fr"},
+                     "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
+            r = yt.videos().insert(part="snippet,status", body=corps,
+                                   media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
+            maj("c_videos", v["id"], statut="publie", ext_id=r["id"], url_pub=f"https://youtube.com/shorts/{r['id']}",
+                publie=dt.datetime.now(dt.timezone.utc).isoformat(), erreur=None)
+            c["faits"] = int(c.get("faits") or 0) + 1
+            maj("c_comptes", c["id"], jour=auj, faits=c["faits"])
+            log(f"  publié sur {c['nom']} : {r['id']}")
+        except HttpError as e:
+            raison = str(e)
+            if "uploadLimitExceeded" in raison or "quotaExceeded" in raison:
+                c["sature"] = auj
+                maj("c_comptes", c["id"], sature=auj)
+                log(f"  {c['nom']} : limite du jour atteinte")
+            else:
+                maj("c_videos", v["id"], statut="erreur", erreur=raison[:300])
+        except Exception as e:
+            maj("c_videos", v["id"], erreur=str(e)[:300])
+            if "invalid_grant" in str(e):
+                maj("c_comptes", c["id"], token="")
+        finally:
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def stats(plan):
+    comptes = {c["id"]: c for c in plan["comptes"] if c.get("token")}
+    par = {}
+    for v in plan["stats"]:
+        par.setdefault(v["compte"], []).append(v)
+    lignes = []
+    for cid, c in comptes.items():
+        try:
+            yt = youtube(c)
+            ch = yt.channels().list(part="statistics,snippet", mine=True).execute().get("items", [])
+            if ch:
+                st = ch[0]["statistics"]
+                lignes.append({"table": "c_comptes", "id": cid, "champs": {
+                    "abonnes": int(st.get("subscriberCount", 0)), "vues_total": int(st.get("viewCount", 0)),
+                    "handle": ch[0]["snippet"].get("customUrl", ""), "maj": dt.datetime.now(dt.timezone.utc).isoformat()}})
+            vids = par.get(cid, [])
+            for i in range(0, len(vids), 50):
+                lot = {x["ext_id"]: x["id"] for x in vids[i:i + 50]}
+                for it in yt.videos().list(part="statistics", id=",".join(lot)).execute().get("items", []):
+                    s = it["statistics"]
+                    lignes.append({"table": "c_videos", "id": lot[it["id"]], "champs": {"vues": int(s.get("viewCount", 0)), "likes": int(s.get("likeCount", 0))}})
+        except Exception as e:
+            log("stats", cid, str(e)[:200])
+    for i in range(0, len(lignes), 80):
+        try:
+            api("/api/r/maj", {"lignes": lignes[i:i + 80]})
+        except Exception as e:
+            log("envoi stats", e)
+    # total du jour (vues cumulées de toutes les vidéos)
+    try:
+        tot = sum(x["champs"].get("vues", 0) for x in lignes if x["table"] == "c_videos")
+        if tot:
+            api("/api/r/maj", {"lignes": [{"table": "c_jours", "id": dt.datetime.now(PARIS).date().isoformat(), "champs": {"vues": tot}}]})
+    except Exception as e:
+        log("jour", e)
+
+
+# ---------------------------------------------------------------- tour complet
+def main():
+    plan = api("/api/r/plan")
+    planning = Planning(plan)
+    pilote = plan["reglages"].get("pilote", "1") == "1"
+    manuel = EVENT != "schedule"
+    log(f"Tour Clipio — {len(plan['niches'])} niches, {len(plan['sources'])} sources, {len(plan['a_publier'])} à publier")
+
+    # 1. sources des campagnes
+    for src in plan["sources"]:
+        if temps_restant() < 300:
+            break
+        log(f"Découpe de la source {src['id']}")
+        try:
+            decouper(src, plan, planning)
+        except Exception as e:
+            maj("c_sources", src["id"], statut="erreur", message=str(e)[:200])
+
+    # 2. vidéos IA
+    if pilote or manuel:
+        fait = {x["niche"]: x["n"] for x in plan["fait_jour"]}
+        titres = {}
+        for t in plan.get("titres", []):
+            titres.setdefault(t["niche"], []).append(t["titre"] or "")
+        file = []
+        cible = PAYLOAD.get("niche")
+        for n in plan["niches"]:
+            if cible and n["id"] != cible:
+                continue
+            reste = int(PAYLOAD.get("nb") or 0) if cible else int(n.get("par_jour") or 0) - fait.get(n["id"], 0)
+            if PAYLOAD.get("sources") and not cible:
+                reste = 0
+            file += [n] * max(0, reste)
+        random.shuffle(file)
+        maxi = int(PAYLOAD.get("max") or 10)
+        for n in file[:maxi]:
+            if temps_restant() < 240:
+                break
+            compte = planning.choisir(json.loads(n.get("comptes") or "[]"))
+            if not compte:
+                log(f"Niche {n['nom']} : aucun compte associé")
+                continue
+            vid = f"ia{random.randint(10 ** 7, 10 ** 8 - 1)}"
+            log(f"Vidéo IA « {n['nom']} » pour {compte}")
+            try:
+                t = fabriquer_ia(n, compte, planning, titres.get(n["id"], []), vid)
+                titres.setdefault(n["id"], []).insert(0, t or "")
+            except Exception as e:
+                log("  échec :", e)
+                maj("c_videos", vid, type="ia", niche=n["id"], compte=compte, statut="erreur", erreur=str(e)[:300],
+                    titre=f"Échec {n['nom']}", cree=dt.datetime.now(dt.timezone.utc).isoformat())
+
+    # 3. publication + 4. vues
+    plan = api("/api/r/plan")
+    publier(plan)
+    stats(plan)
+    log("Tour terminé")
+
+
+if __name__ == "__main__":
+    main()
