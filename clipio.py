@@ -240,15 +240,43 @@ STYLES = {
     "histoire": "une mini-histoire vraie racontée comme un thriller, avec du suspense jusqu'à la chute",
     "rappel": "un rappel calme, inspirant et bienveillant qui touche le cœur",
     "explication": "une explication claire et neutre, comme un prof génial qui simplifie",
+    "actu_foot": "un résumé dynamique des derniers matchs de foot comme un journaliste sportif survolté : scores, surprise, enjeu",
 }
+
+LIGUES = {"4334": "Ligue 1", "4328": "Premier League", "4335": "Liga", "4332": "Serie A", "4331": "Bundesliga", "4480": "Ligue des champions"}
+
+
+def resultats_foot():
+    """Derniers résultats réels (TheSportsDB, gratuit et sans inscription)."""
+    lignes, limite = [], (dt.date.today() - dt.timedelta(days=6)).isoformat()
+    for lid, nom in LIGUES.items():
+        for cle in ("3", "123"):
+            try:
+                d = http(f"https://www.thesportsdb.com/api/v1/json/{cle}/eventspastleague.php?id={lid}", timeout=30)
+                evs = d.get("events") or []
+                for e in evs:
+                    if (e.get("dateEvent") or "") >= limite and e.get("intHomeScore") not in (None, ""):
+                        lignes.append(f"{nom} ({e['dateEvent']}) : {e['strHomeTeam']} {e['intHomeScore']}-{e['intAwayScore']} {e['strAwayTeam']}")
+                break
+            except Exception as ex:
+                log("résultats", nom, str(ex)[:80])
+        time.sleep(1)
+    return lignes
 
 
 def script_ia(niche, deja):
+    infos = ""
+    if niche.get("style") == "actu_foot":
+        res = resultats_foot()
+        if not res:
+            raise RuntimeError("Aucun résultat de match récent trouvé")
+        infos = ("\nRésultats RÉELS des derniers jours (utilise uniquement ces scores, n'invente aucun score, buteur ni détail ; "
+                 "choisis un angle : le match choc, la grosse surprise ou le tour d'un championnat) :\n" + "\n".join(res[:60]) + "\n")
     consigne = f"""Tu écris des vidéos verticales courtes (YouTube Shorts / TikTok) en {('français' if niche.get('langue', 'fr') == 'fr' else niche['langue'])} qui font des millions de vues.
 Thème de la chaîne : {niche['theme']}
 Format : {STYLES.get(niche.get('style'), STYLES['faits'])}.
 Sujets déjà traités (n'en reprends aucun) : {'; '.join(deja[:40]) or 'aucun'}.
-
+{infos}
 Règles :
 - 1re phrase = accroche choc qui donne envie de rester (question, chiffre fou, promesse).
 - 8 à 10 phrases courtes, 110 à 140 mots au total (environ 45 secondes à l'oral), ton oral et vivant, tutoiement.
@@ -259,7 +287,7 @@ Règles :
 Réponds uniquement en JSON :
 {{"sujet": "...", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
 "accroche": "4 à 6 mots en haut de l'écran", "phrases": ["..."], "images": ["..."],
-"recherches": ["pour chaque phrase, 1 à 3 mots-clés en anglais pour trouver une photo réelle (ex: octopus ocean)"],
+"recherches": ["pour chaque phrase, 1 à 3 mots-clés en anglais simples et concrets pour trouver une vidéo ou photo d'illustration (ex: octopus ocean, stadium crowd, money cash)"],
 "description": "2 phrases engageantes pour la description", "hashtags": ["#shorts", "...5 à 8 hashtags"]}}"""
     s = gemini(consigne)
     if not s.get("phrases"):
@@ -387,9 +415,58 @@ def image_pexels(mots, f, graine):
         return False
 
 
-def image(prompt, mots, f, graine):
-    # Pexels (photos réelles, gratuit avec une clé) puis Gemini ; sinon fond animé (plus propre qu'une photo hors sujet)
-    return image_pexels(mots, f, graine) or image_gemini(prompt, f)
+def video_pexels(mots, f, graine, dd, deja):
+    cle = os.environ.get("PEXELS_KEY")
+    if not cle:
+        return False
+    try:
+        d = http("https://api.pexels.com/videos/search?" + urllib.parse.urlencode(
+            {"query": mots, "orientation": "portrait", "per_page": 15, "size": "medium"}), headers={"Authorization": cle}, timeout=40)
+        vids = [v for v in d.get("videos") or [] if v["id"] not in deja and v.get("duration", 0) >= min(dd, 6)]
+        if not vids:
+            return False
+        v = random.Random(graine).choice(vids[:8])
+        fichiers = [x for x in v.get("video_files", []) if x.get("file_type") == "video/mp4" and (x.get("height") or 0) >= 1000]
+        fichiers.sort(key=lambda x: x.get("height") or 9999)
+        if not fichiers:
+            return False
+        open(f, "wb").write(http(fichiers[0]["link"], timeout=120, brut=True))
+        deja.add(v["id"])
+        return True
+    except Exception as e:
+        log("vidéo Pexels", str(e)[:120])
+        return False
+
+
+def image_openverse(mots, f, graine):
+    """Photo sous licence libre (Openverse, sans clé)."""
+    try:
+        d = http("https://api.openverse.org/v1/images/?" + urllib.parse.urlencode(
+            {"q": mots, "page_size": 20, "license_type": "commercial", "mature": "false"}), timeout=40)
+        res = [r for r in d.get("results") or [] if (r.get("width") or 0) >= 700]
+        random.Random(graine).shuffle(res)
+        for r in res[:4]:
+            try:
+                b = http(r["url"], timeout=40, brut=True)
+                if len(b) > 20000 and (b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n"):
+                    open(f, "wb").write(b)
+                    return True
+            except Exception:
+                continue
+    except Exception as e:
+        log("image Openverse", str(e)[:120])
+    return False
+
+
+def media(prompt, mots, d, k, graine, dd, deja):
+    """Renvoie (chemin, 'video'|'image') ou (None, None)."""
+    v = f"{d}/m{k}.mp4"
+    if video_pexels(mots, v, graine, dd, deja):
+        return v, "video"
+    i = f"{d}/i{k}.jpg"
+    if image_pexels(mots, i, graine) or image_openverse(mots, i, graine) or image_gemini(prompt, i):
+        return i, "image"
+    return None, None
 
 
 PALETTES = [("0x0b1d3a", "0x6a1b9a"), ("0x081c15", "0x1b4332"), ("0x2b0b3f", "0xd6336c"), ("0x0d1b2a", "0x1b6ca8"),
@@ -412,35 +489,40 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     log(f"  script : {s.get('titre')}")
     morceaux, mots, total = voix(s["phrases"], niche.get("voix") or "fr-FR-HenriNeural", d)
     graine = random.randint(1, 10 ** 6)
-    ok = []
+    medias, deja_v = [], set()
     for k, pr in enumerate(s["images"]):  # une par une : les banques d'images limitent les rafales
-        ok.append(image(pr, s["recherches"][k], f"{d}/i{k}.jpg", graine + k * 7))
-        time.sleep(1.5)
-    log(f"  images : {sum(ok)}/{len(ok)}")
-    # segments animés (lent travelling, sens alterné)
+        medias.append(media(pr, s["recherches"][k], d, k, graine + k * 7, morceaux[k][1], deja_v))
+        time.sleep(1)
+    ok = [m[0] is not None for m in medias]
+    log(f"  visuels : {sum(ok)}/{len(ok)} ({sum(1 for m in medias if m[1] == 'video')} vidéos)")
     segs = []
     for i, (fa, dd) in enumerate(morceaux):
-        src = f"{d}/i{i}.jpg" if ok[i] else None
-        if not src:
-            src = next((f"{d}/i{k}.jpg" for k in range(len(ok)) if ok[k]), None)
+        src, genre = medias[i]
         out = f"{d}/s{i}.mp4"
         sens = ["(iw-ow)*t/%f" % dd, "(iw-ow)*(1-t/%f)" % dd][i % 2]
         vy = ["(ih-oh)/2", "(ih-oh)*t/%f" % dd][(i // 2) % 2]
-        if src and not ok[i]:
-            src = None  # pas de photo pour cette phrase : fond animé
-        if src and largeur_hauteur(src) > 0.8:
-            # photo horizontale : fond flou + photo entière qui glisse doucement
-            ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-filter_complex",
-                   "[0]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:2,eq=brightness=-0.18[bg];"
-                   f"[b]scale=1300:-2,crop=1080:ih:x='{sens}':y=0,eq=saturation=1.15:contrast=1.05[fg];"
-                   "[bg][fg]overlay=0:(H-h)/2-140,fps=30,format=yuv420p",
-                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
-        elif src:
-            ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-vf",
-                   f"scale=1240:2204:force_original_aspect_ratio=increase,crop=1240:2204,crop=1080:1920:x='{sens}':y='{vy}',"
-                   "eq=saturation=1.15:contrast=1.05,fps=30,format=yuv420p",
-                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
-        else:
+        try:
+            if genre == "video":
+                ffmpeg("-stream_loop", "-1", "-t", f"{dd:.3f}", "-i", src, "-an", "-vf",
+                       "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,eq=saturation=1.1:contrast=1.05,fps=30,format=yuv420p",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
+            elif genre == "image" and largeur_hauteur(src) > 0.8:
+                # photo horizontale : fond flou + photo entière qui glisse doucement
+                ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-filter_complex",
+                       "[0]split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:2,eq=brightness=-0.18[bg];"
+                       f"[b]scale=1300:-2,crop=1080:ih:x='{sens}':y=0,eq=saturation=1.15:contrast=1.05[fg];"
+                       "[bg][fg]overlay=0:(H-h)/2-140,fps=30,format=yuv420p",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
+            elif genre == "image":
+                ffmpeg("-loop", "1", "-t", f"{dd:.3f}", "-i", src, "-vf",
+                       f"scale=1240:2204:force_original_aspect_ratio=increase,crop=1240:2204,crop=1080:1920:x='{sens}':y='{vy}',"
+                       "eq=saturation=1.15:contrast=1.05,fps=30,format=yuv420p",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", out)
+            else:
+                raise RuntimeError("pas de visuel")
+        except Exception as e:
+            if genre:
+                log("  segment", i, str(e)[:120])
             c0, c1 = PALETTES[(hash(niche["id"]) + i) % len(PALETTES)]
             try:
                 ffmpeg("-f", "lavfi", "-t", f"{dd:.3f}", "-i",
@@ -468,8 +550,8 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     desc = s.get("description", "")
     if niche.get("cta"):
         desc += "\n\n" + niche["cta"]
-    if any(ok) and os.environ.get("PEXELS_KEY"):
-        desc += "\n\nPhotos : Pexels."
+    if any(ok):
+        desc += "\n\nVisuels : Pexels / Openverse (licences libres)."
     connecte = bool((planning.comptes.get(compte) or {}).get("token"))
     maj("c_videos", vid, type="ia", niche=niche["id"], titre=s.get("titre", s.get("sujet", ""))[:100],
         description=desc, hashtags=tags, script=json.dumps(s, ensure_ascii=False), compte=compte, plateforme="youtube",
