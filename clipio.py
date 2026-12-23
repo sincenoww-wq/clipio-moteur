@@ -458,13 +458,53 @@ def image_openverse(mots, f, graine):
     return False
 
 
+def video_pixabay(mots, f, graine, dd, deja):
+    cle = os.environ.get("PIXABAY_KEY")
+    if not cle:
+        return False
+    try:
+        d = http("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
+            {"key": cle, "q": mots[:90], "safesearch": "true", "per_page": 20}), timeout=40)
+        hits = [h for h in d.get("hits") or [] if h["id"] not in deja and h.get("duration", 0) >= min(dd, 5)]
+        if not hits:
+            return False
+        h = random.Random(graine).choice(hits[:10])
+        v = h["videos"].get("medium") or h["videos"].get("large") or h["videos"].get("small")
+        if not v or not v.get("url"):
+            return False
+        open(f, "wb").write(http(v["url"], timeout=120, brut=True))
+        deja.add(h["id"])
+        return True
+    except Exception as e:
+        log("vidéo Pixabay", str(e)[:120])
+        return False
+
+
+def image_pixabay(mots, f, graine):
+    cle = os.environ.get("PIXABAY_KEY")
+    if not cle:
+        return False
+    try:
+        d = http("https://pixabay.com/api/?" + urllib.parse.urlencode(
+            {"key": cle, "q": mots[:90], "image_type": "photo", "safesearch": "true", "per_page": 20}), timeout=40)
+        hits = d.get("hits") or []
+        if not hits:
+            return False
+        h = random.Random(graine).choice(hits[:10])
+        open(f, "wb").write(http(h.get("largeImageURL") or h["webformatURL"], timeout=60, brut=True))
+        return True
+    except Exception as e:
+        log("image Pixabay", str(e)[:120])
+        return False
+
+
 def media(prompt, mots, d, k, graine, dd, deja):
     """Renvoie (chemin, 'video'|'image') ou (None, None)."""
     v = f"{d}/m{k}.mp4"
-    if video_pexels(mots, v, graine, dd, deja):
+    if video_pixabay(mots, v, graine, dd, deja) or video_pexels(mots, v, graine, dd, deja):
         return v, "video"
     i = f"{d}/i{k}.jpg"
-    if image_pexels(mots, i, graine) or image_openverse(mots, i, graine) or image_gemini(prompt, i):
+    if image_pixabay(mots, i, graine) or image_pexels(mots, i, graine) or image_openverse(mots, i, graine) or image_gemini(prompt, i):
         return i, "image"
     return None, None
 
