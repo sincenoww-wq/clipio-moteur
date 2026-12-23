@@ -821,8 +821,10 @@ def decouper(src, plan, planning):
     try:
         f = telecharger_source(src, d)
     except Exception as e:
-        return maj("c_sources", src["id"], statut="erreur",
-                   message="Téléchargement refusé (YouTube bloque souvent les serveurs) : envoie plutôt le fichier." if src.get("lien") else str(e)[:200])
+        if src.get("lien") and re.search(r"youtube\.com|youtu\.be", src["lien"]) and not src.get("fichier"):
+            # YouTube bloque les serveurs du cloud : le relais du PC télécharge la vidéo et la renvoie
+            return maj("c_sources", src["id"], statut="attente_pc", message="YouTube bloque le cloud : ton PC va la récupérer")
+        return maj("c_sources", src["id"], statut="erreur", message=str(e)[:200] or "Téléchargement impossible")
     total = min(duree(f), 40 * 60)
     maj("c_sources", src["id"], message="Transcription…")
     try:
