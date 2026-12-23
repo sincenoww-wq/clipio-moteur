@@ -664,7 +664,11 @@ def radar(plan):
         if c["id"] not in statuts:
             champs["statut"] = "nouveau"
         lignes.append({"table": "c_radar", "id": c["id"], "champs": champs})
-        if yt and statuts.get(c["id"], "nouveau") == "nouveau" and not c.get("requiresApplication") and restant > 300:
+        deja_branchee = any(x.get("cr_id") == c["id"] for x in plan["campagnes"])
+        # jamais en automatique : jeux d'argent, contenu adulte, ou marque qui demande de cacher le partenariat
+        douteux = re.search(r"gambl|casino|betting|pari|adult|onlyfans|dating", cat.lower()) or \
+            re.search(r"no paid partnership|don.?t (disclose|label)|without (#ad|disclosure)|sans mention", (c.get("description") or "").lower())
+        if yt and not deja_branchee and not douteux and statuts.get(c["id"], "nouveau") == "nouveau" and not c.get("requiresApplication") and restant > 300:
             cands.append((score, c, champs))
     for i in range(0, len(lignes), 60):
         try:
@@ -682,7 +686,11 @@ def radar(plan):
                 det = http(f"{CR}/api/campaign/campaigns/{c['id']}", timeout=30).get("data") or {}
             except Exception:
                 continue
-            pays = (((det.get("configuration") or {}).get("discover") or {}).get("heroCountries")) or []
+            conf = det.get("configuration") or {}
+            types = [t.get("id") for t in ((conf.get("content") or {}).get("contentTypes") or [])]
+            if types and "clipping" not in types:
+                continue  # UGC (filmer soi-même) : pas automatisable
+            pays = ((conf.get("discover") or {}).get("heroCountries")) or []
             texte = (c.get("description") or "").lower()
             if "FR" not in pays and not re.search(r"fran[çc]ais|french|france|francophone", texte):
                 continue
@@ -897,11 +905,19 @@ def publier(plan):
             if "#shorts" not in titre.lower() and len(titre) < 90:
                 titre += " #Shorts"
             tags = [t.strip("#") for t in (v.get("hashtags") or "").split() if t.startswith("#")][:12]
-            corps = {"snippet": {"title": titre[:100], "description": ((v.get("description") or "") + "\n\n" + (v.get("hashtags") or "")).strip()[:4900],
+            corps = {"paidProductPlacementDetails": {"hasPaidProductPlacement": bool(v.get("campagne"))},
+                     "snippet": {"title": titre[:100], "description": ((v.get("description") or "") + "\n\n" + (v.get("hashtags") or "")).strip()[:4900],
                                  "tags": tags, "categoryId": "24", "defaultLanguage": "fr"},
                      "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
-            r = yt.videos().insert(part="snippet,status", body=corps,
-                                   media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
+            try:
+                r = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=corps,
+                                       media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
+            except HttpError as e:
+                if "uploadLimitExceeded" in str(e) or "quotaExceeded" in str(e):
+                    raise
+                corps.pop("paidProductPlacementDetails", None)  # champ refusé : on publie sans
+                r = yt.videos().insert(part="snippet,status", body=corps,
+                                       media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
             maj("c_videos", v["id"], statut="publie", ext_id=r["id"], url_pub=f"https://youtube.com/shorts/{r['id']}",
                 publie=dt.datetime.now(dt.timezone.utc).isoformat(), erreur=None)
             c["faits"] = int(c.get("faits") or 0) + 1
