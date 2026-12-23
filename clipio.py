@@ -36,6 +36,18 @@ def log(*a):
     print(*a, flush=True)
 
 
+ENFANT = False  # vrai pendant la fabrication d'une vidéo de la niche « dessins animés enfants »
+
+
+def etape(nom, detail=""):
+    """Étape en cours, affichée en direct dans l'onglet Workflow."""
+    try:
+        maj("c_reglages", "etape", valeur=json.dumps({"etape": nom, "detail": str(detail)[:160],
+                                                      "heure": dt.datetime.now(dt.timezone.utc).isoformat(), "run": os.environ.get("GITHUB_RUN_ID", "")}))
+    except Exception:
+        pass
+
+
 def temps_restant():
     return BUDGET - (time.time() - DEBUT)
 
@@ -240,6 +252,7 @@ STYLES = {
     "histoire": "une mini-histoire vraie racontée comme un thriller, avec du suspense jusqu'à la chute",
     "rappel": "un rappel calme, inspirant et bienveillant qui touche le cœur",
     "explication": "une explication claire et neutre, comme un prof génial qui simplifie",
+    "enfants": "une mini-histoire douce et joyeuse pour les tout-petits (2-6 ans) avec un petit animal mignon pour héros, des mots très simples et une petite leçon gentille (partager, dire merci, avoir du courage), sans peur ni violence",
     "actu_foot": "un résumé dynamique des derniers matchs de foot comme un journaliste sportif survolté : scores, surprise, enjeu",
 }
 
@@ -264,6 +277,11 @@ def resultats_foot():
     return lignes
 
 
+ENF = """- Public : jeunes enfants. Phrases de 5 à 10 mots, voix de conteur tendre. Pas d'appel à s'abonner ni à commenter (interdit pour les vidéos enfants) : termine par une petite morale.
+- Chaque mot-clé de recherche commence par « cute cartoon » (ex : cute cartoon bunny, cute cartoon forest, cute cartoon puppy).
+"""
+
+
 def script_ia(niche, deja):
     infos = ""
     if niche.get("style") == "actu_foot":
@@ -283,7 +301,7 @@ Règles :
 - Dernière phrase = appel à s'abonner ou à commenter, naturel.
 - Aucune information inventée, aucune citation inventée, rien de choquant ni de trompeur.
 - Pour chaque phrase, un prompt d'image en anglais très visuel (sujet, décor, lumière), sans texte dans l'image, sans personne célèbre réelle.
-
+{ENF if niche.get("style") == "enfants" else ""}
 Réponds uniquement en JSON :
 {{"sujet": "...", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
 "accroche": "4 à 6 mots en haut de l'écran", "phrases": ["..."], "images": ["..."],
@@ -466,7 +484,7 @@ def video_pixabay(mots, f, graine, dd, deja):
         d = http("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
             {"key": cle, "q": mots[:90], "safesearch": "true", "per_page": 20}), timeout=40)
         hits = [h for h in d.get("hits") or [] if h["id"] not in deja and h.get("duration", 0) >= min(dd, 5)
-                and not re.search(r"green ?screen|chroma|alpha|transparent|overlay|animation|cartoon", (h.get("tags") or "").lower())]
+                and not re.search(r"green ?screen|chroma|alpha|transparent|overlay" + ("" if ENFANT else "|animation|cartoon"), (h.get("tags") or "").lower())]
         if not hits:
             return False
         h = random.Random(graine).choice(hits[:10])
@@ -487,7 +505,7 @@ def image_pixabay(mots, f, graine):
         return False
     try:
         d = http("https://pixabay.com/api/?" + urllib.parse.urlencode(
-            {"key": cle, "q": mots[:90], "image_type": "photo", "safesearch": "true", "per_page": 20}), timeout=40)
+            {"key": cle, "q": mots[:90], "image_type": "illustration" if ENFANT else "photo", "safesearch": "true", "per_page": 20}), timeout=40)
         hits = d.get("hits") or []
         if not hits:
             return False
@@ -524,6 +542,8 @@ def largeur_hauteur(f):
 
 
 def fabriquer_ia(niche, compte, planning, deja, vid):
+    global ENFANT
+    ENFANT = niche.get("style") == "enfants"
     d = f"/tmp/{vid}"
     os.makedirs(d, exist_ok=True)
     s = script_ia(niche, deja)
@@ -891,6 +911,7 @@ def publier(plan):
     comptes = {c["id"]: c for c in plan["comptes"]}
     auj = dt.date.today().isoformat()
     clients = {}
+    enfants = {n["id"] for n in plan.get("niches", []) if n.get("style") == "enfants"}
     for v in plan["a_publier"]:
         c = comptes.get(v.get("compte"))
         if not c or not c.get("token") or c.get("sature") == auj:
@@ -899,6 +920,7 @@ def publier(plan):
             c["jour"], c["faits"] = auj, 0
         if int(c.get("faits") or 0) >= int(c.get("quota") or 6):
             continue
+        etape("publication", f"{(v.get('titre') or '')[:60]} → {c['id']}")
         f = f"/tmp/pub-{v['id']}.mp4"
         try:
             open(f, "wb").write(http(v["video_url"], timeout=300, brut=True))
@@ -911,7 +933,7 @@ def publier(plan):
             corps = {"paidProductPlacementDetails": {"hasPaidProductPlacement": bool(v.get("campagne"))},
                      "snippet": {"title": titre[:100], "description": ((v.get("description") or "") + "\n\n" + (v.get("hashtags") or "")).strip()[:4900],
                                  "tags": tags, "categoryId": "24", "defaultLanguage": "fr"},
-                     "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}}
+                     "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": v.get("niche") in enfants}}
             try:
                 r = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=corps,
                                        media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
@@ -986,8 +1008,10 @@ def main():
     planning = Planning(plan)
     pilote = plan["reglages"].get("pilote", "1") == "1"
     manuel = EVENT != "schedule"
+    etape("radar", "Recherche des campagnes payées")
     try:
         radar(plan)
+        etape("sources", "Préparation des campagnes et des sources")
         preparer_campagnes(plan)
         plan = api("/api/r/plan")
         planning = Planning(plan)
@@ -1000,6 +1024,7 @@ def main():
         if temps_restant() < 300:
             break
         log(f"Découpe de la source {src['id']}")
+        etape("decoupe", f"Clips de la campagne {src.get('campagne')}")
         try:
             decouper(src, plan, planning)
         except Exception as e:
@@ -1031,6 +1056,7 @@ def main():
                 continue
             vid = f"ia{random.randint(10 ** 7, 10 ** 8 - 1)}"
             log(f"Vidéo IA « {n['nom']} » pour {compte}")
+            etape("fabrication", f"{n['nom']} → {compte}")
             try:
                 t = fabriquer_ia(n, compte, planning, titres.get(n["id"], []), vid)
                 titres.setdefault(n["id"], []).insert(0, t or "")
@@ -1054,8 +1080,11 @@ def main():
         log(f"{len(lignes)} vidéo(s) en attente programmée(s)")
     # 4. publication + 5. vues
     plan = api("/api/r/plan")
+    etape("publication", f"{len(plan.get('a_publier', []))} vidéo(s) à l'heure")
     publier(plan)
+    etape("stats", "Mise à jour des vues")
     stats(plan)
+    etape("fini", "Tour terminé")
     log("Tour terminé")
 
 
