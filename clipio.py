@@ -602,12 +602,170 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     return s.get("titre")
 
 
+# ---------------------------------------------------------------- radar des campagnes payées
+CR = "https://contentrewards.com"
+
+
+def comptes_pour(nom, cat, desc):
+    t = f"{nom} {cat} {desc}".lower()
+    regles = [(r"nba|basket", ["yt9"]), (r"ufc|mma|boxe|boxing|fight|combat|kick", ["yt10"]),
+              (r"foot|soccer|ligue|premier league|match", ["yt4"]), (r"gaming|game|jeu|fortnite|minecraft|twitch|stream", ["yt8"]),
+              (r"trading|crypto|forex|bourse|invest|prop firm|funded", ["yt6"]), (r"politi|news|actu|debate|débat", ["yt3"]),
+              (r"\bai\b|\bia\b|tech|software|saas", ["yt2"]), (r"islam|muslim|quran|coran|imam|relig", ["yt1"]),
+              (r"charit|ong|humanit|solidar|donat", ["yt7"])]
+    for motif, c in regles:
+        if re.search(motif, t):
+            return c
+    return ["yt5"]
+
+
+def radar(plan):
+    """Relève toutes les campagnes payées publiques, les note, active les meilleures, et branche leurs sources."""
+    reg = plan["reglages"]
+    maint = dt.datetime.now(dt.timezone.utc)
+    derniere = reg.get("radar_maj") or ""
+    force = bool(PAYLOAD.get("radar"))
+    if not force and derniere and (maint - dt.datetime.fromisoformat(derniere)).total_seconds() < 5 * 3600:
+        return
+    statuts = {r["id"]: r["statut"] for r in plan.get("radar", [])}
+    vus, curseur, lignes = [], None, []
+    for page in range(10):
+        q = {"collapseGroups": "true", "limit": 50, "view": "summary"}
+        if curseur:
+            q["cursor"] = curseur
+        try:
+            d = http(f"{CR}/api/campaign/campaigns/discover?" + urllib.parse.urlencode(q), timeout=40)
+        except Exception as e:
+            log("radar", str(e)[:150])
+            break
+        vus += d.get("data") or []
+        curseur = (d.get("pagination") or {}).get("nextCursor")
+        if not curseur:
+            break
+    log(f"Radar : {len(vus)} campagnes trouvées")
+    cands = []
+    for c in vus:
+        if c.get("status") != "active" or c.get("private"):
+            continue
+        plats = c.get("platforms") or []
+        pay = {p["platform"]: p for p in c.get("payouts") or []}
+        cpm = ((pay.get("youtube") or {}).get("rateCents") or c.get("primaryPayoutCents") or 0) / 100
+        budget = (c.get("budgetCents") or 0) / 100
+        m = c.get("metrics") or {}
+        restant = max(0.0, budget - (m.get("budgetSpentCents") or 0) / 100)
+        crea = int(m.get("creatorCount") or 0)
+        cat = ", ".join(x.get("name", "") for x in c.get("categories") or [])
+        yt = "youtube" in plats
+        score = round(cpm * min(restant, 8000) / 1000 * (1.0 if yt else 0.3) / (1 + crea / 80) * (0.5 if c.get("requiresApplication") else 1), 3)
+        champs = {"nom": c.get("name", "")[:120], "marque": c.get("organizationName", ""), "cpm": cpm, "budget": budget,
+                  "restant": round(restant, 2), "createurs": crea, "plateformes": ",".join(plats), "categorie": cat,
+                  "description": (c.get("description") or "")[:1500], "candidature": 1 if c.get("requiresApplication") else 0,
+                  "lancee": c.get("launchDate"), "score": score, "maj": maint.isoformat()}
+        if c["id"] not in statuts:
+            champs["statut"] = "nouveau"
+        lignes.append({"table": "c_radar", "id": c["id"], "champs": champs})
+        if yt and statuts.get(c["id"], "nouveau") == "nouveau" and not c.get("requiresApplication") and restant > 300:
+            cands.append((score, c, champs))
+    for i in range(0, len(lignes), 60):
+        try:
+            api("/api/r/maj", {"lignes": lignes[i:i + 60]})
+        except Exception as e:
+            log("radar envoi", e)
+    # activation automatique des meilleures campagnes qui visent un public francophone
+    if reg.get("radar_auto", "1") == "1":
+        actives = [x for x in plan["campagnes"] if x.get("cr_id") and x.get("actif")]
+        place = int(reg.get("radar_max") or 6) - len(actives)
+        for score, c, champs in sorted(cands, key=lambda x: -x[0]):
+            if place <= 0:
+                break
+            try:
+                det = http(f"{CR}/api/campaign/campaigns/{c['id']}", timeout=30).get("data") or {}
+            except Exception:
+                continue
+            pays = (((det.get("configuration") or {}).get("discover") or {}).get("heroCountries")) or []
+            texte = (c.get("description") or "").lower()
+            if "FR" not in pays and not re.search(r"fran[çc]ais|french|france|francophone", texte):
+                continue
+            cid = "cr-" + c["id"][:8]
+            api("/api/r/maj", {"lignes": [
+                {"table": "c_campagnes", "id": cid, "champs": {"nom": champs["nom"], "cpm": champs["cpm"], "lien": f"{CR}/c/campaigns/{c['id']}",
+                 "cr_id": c["id"], "comptes": comptes_pour(champs["nom"], champs["categorie"], texte), "actif": 1,
+                 "hashtags": "#shorts", "cree": maint.isoformat()}},
+                {"table": "c_radar", "id": c["id"], "champs": {"statut": "actif"}}]})
+            log(f"  campagne activée : {champs['nom']} ({champs['cpm']} $/1k)")
+            place -= 1
+    api("/api/r/maj", {"lignes": [{"table": "c_reglages", "id": "radar_maj", "champs": {"valeur": maint.isoformat()}}]})
+
+
+def preparer_campagnes(plan):
+    """Pour chaque campagne branchée : règles (mentions, hashtags) lues par l'IA, puis nouvelles vidéos sources."""
+    for c in plan["campagnes"]:
+        if not c.get("actif"):
+            continue
+        champs = {}
+        if c.get("cr_id") and not c.get("consigne") and GEM:
+            try:
+                det = http(f"{CR}/api/campaign/campaigns/{c['cr_id']}", timeout=30).get("data") or {}
+                r = gemini(f"""Voici une campagne de clipping payée. Extrais ses règles pour les respecter à la lettre.
+Nom : {det.get('name')}
+Description : {det.get('description')}
+Réponds en JSON : {{"mentions": "@comptes à mentionner obligatoirement (ou vide)", "hashtags": "#hashtags obligatoires séparés par des espaces (inclure #shorts)",
+"consigne": "1 ou 2 lignes en français à mettre dans la description (appel à l'action demandé par la marque, ou vide)",
+"sources": ["liens vers les vidéos à découper si la description en donne (YouTube, Google Drive, Dropbox), sinon liste vide"]}}""", 0.2)
+                champs = {"mentions": r.get("mentions", "")[:300], "hashtags": (r.get("hashtags") or "#shorts")[:300],
+                          "consigne": (r.get("consigne") or " ")[:500]}
+                if r.get("sources") and not c.get("sources_auto"):
+                    champs["sources_auto"] = "\n".join(r["sources"][:5])
+                    c["sources_auto"] = champs["sources_auto"]
+                maj("c_campagnes", c["id"], **champs)
+            except Exception as e:
+                log("règles campagne", c["nom"], str(e)[:150])
+        liens = [x.strip() for x in (c.get("sources_auto") or "").split() if x.strip().startswith("http")]
+        if not liens:
+            continue
+        deja = set(json.loads(c.get("vus") or "[]"))
+        nouveaux = []
+        for l in liens:
+            try:
+                nouveaux += [x for x in lister_source(l) if x not in deja]
+            except Exception as e:
+                log("source auto", l[:80], str(e)[:150])
+        for u in nouveaux[:3]:
+            sid = f"a{random.randint(10 ** 8, 10 ** 9 - 1)}"
+            api("/api/r/maj", {"lignes": [{"table": "c_sources", "id": sid, "champs": {
+                "campagne": c["id"], "lien": u, "nb": 3, "statut": "a_faire", "message": "Ajoutée automatiquement",
+                "cree": dt.datetime.now(dt.timezone.utc).isoformat()}}]})
+            deja.add(u)
+        if nouveaux:
+            log(f"  {c['nom']} : {min(3, len(nouveaux))} nouvelle(s) vidéo(s) à découper")
+            maj("c_campagnes", c["id"], vus=list(deja)[-500:])
+
+
+def lister_source(lien):
+    """Liste les vidéos d'un lien : dossier Google Drive, chaîne ou playlist YouTube, ou fichier direct."""
+    if "drive.google.com" in lien and "folders" in lien:
+        import gdown
+        fichiers = gdown.download_folder(url=lien, skip_download=True, quiet=True) or []
+        return [f"https://drive.google.com/uc?id={f.id}" for f in fichiers
+                if str(getattr(f, "path", "")).lower().endswith((".mp4", ".mov", ".mkv", ".webm"))]
+    if re.search(r"youtube\.com/(@|channel/|c/|playlist|user/)", lien):
+        out = run("yt-dlp", "--flat-playlist", "-J", "--playlist-end", "8", lien, timeout=120)
+        return [f"https://www.youtube.com/watch?v={e['id']}" for e in json.loads(out).get("entries", []) if e.get("id")]
+    return [lien]
+
+
 # ---------------------------------------------------------------- découpe des campagnes
 def telecharger_source(src, d):
     f = f"{d}/src.mp4"
     if src.get("fichier"):
         run("gh", "release", "download", src["fichier"], "-p", "src.mp4", "-D", d, "--clobber")
         return f
+    if "drive.google.com" in src["lien"]:
+        import gdown
+        gdown.download(url=src["lien"], output=f, quiet=True, fuzzy=True)
+        if os.path.exists(f) and os.path.getsize(f) > 10000:
+            return f
+        raise RuntimeError("Téléchargement Google Drive impossible")
     run("yt-dlp", "-q", "--no-playlist", "-f", "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
         "--merge-output-format", "mp4", "-o", f, src["lien"], timeout=1500)
     return f
@@ -809,6 +967,13 @@ def main():
     planning = Planning(plan)
     pilote = plan["reglages"].get("pilote", "1") == "1"
     manuel = EVENT != "schedule"
+    try:
+        radar(plan)
+        preparer_campagnes(plan)
+        plan = api("/api/r/plan")
+        planning = Planning(plan)
+    except Exception as e:
+        log("radar / campagnes :", str(e)[:200])
     log(f"Tour Clipio — {len(plan['niches'])} niches, {len(plan['sources'])} sources, {len(plan['a_publier'])} à publier")
 
     # 1. sources des campagnes
@@ -833,7 +998,7 @@ def main():
             if cible and n["id"] != cible:
                 continue
             reste = int(PAYLOAD.get("nb") or 0) if cible else int(n.get("par_jour") or 0) - fait.get(n["id"], 0)
-            if PAYLOAD.get("sources") and not cible:
+            if (PAYLOAD.get("sources") or PAYLOAD.get("radar")) and not cible:
                 reste = 0
             file += [n] * max(0, reste)
         random.shuffle(file)
