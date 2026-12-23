@@ -1039,7 +1039,20 @@ def main():
                 maj("c_videos", vid, type="ia", niche=n["id"], compte=compte, statut="erreur", erreur=str(e)[:300],
                     titre=f"Échec {n['nom']}", cree=dt.datetime.now(dt.timezone.utc).isoformat())
 
-    # 3. publication + 4. vues
+    # 3. vidéos en attente d'une chaîne connectée : on les programme dès que la connexion arrive
+    plan = api("/api/r/plan")
+    planning = Planning(plan)
+    lignes = []
+    for v in plan.get("manuels", []):
+        c = planning.comptes.get(v.get("compte")) or {}
+        if c.get("token"):
+            cr = planning.creneau(v["compte"])
+            if cr:
+                lignes.append({"table": "c_videos", "id": v["id"], "champs": {"statut": "pret", "prevu": cr}})
+    if lignes:
+        api("/api/r/maj", {"lignes": lignes})
+        log(f"{len(lignes)} vidéo(s) en attente programmée(s)")
+    # 4. publication + 5. vues
     plan = api("/api/r/plan")
     publier(plan)
     stats(plan)
