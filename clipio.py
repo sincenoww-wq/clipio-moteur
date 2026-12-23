@@ -465,7 +465,8 @@ def video_pixabay(mots, f, graine, dd, deja):
     try:
         d = http("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
             {"key": cle, "q": mots[:90], "safesearch": "true", "per_page": 20}), timeout=40)
-        hits = [h for h in d.get("hits") or [] if h["id"] not in deja and h.get("duration", 0) >= min(dd, 5)]
+        hits = [h for h in d.get("hits") or [] if h["id"] not in deja and h.get("duration", 0) >= min(dd, 5)
+                and not re.search(r"green ?screen|chroma|alpha|transparent|overlay|animation|cartoon", (h.get("tags") or "").lower())]
         if not hits:
             return False
         h = random.Random(graine).choice(hits[:10])
