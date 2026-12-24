@@ -726,11 +726,52 @@ def radar(plan):
     api("/api/r/maj", {"lignes": [{"table": "c_reglages", "id": "radar_maj", "champs": {"valeur": maint.isoformat()}}]})
 
 
+def cr_id_de(c):
+    """Identifiant Content Rewards d'une campagne : champ cr_id, sinon tiré de son lien."""
+    if c.get("cr_id"):
+        return c["cr_id"]
+    m = re.search(r"/campaigns/([0-9a-f-]{36})", c.get("lien") or "")
+    return m.group(1) if m else None
+
+
+def fusion(existant, ajouts):
+    """Ajoute à une liste de mots (#hashtags, @mentions) ceux qui manquent, sans doublon (casse ignorée)."""
+    mots = (existant or "").split()
+    vus = {m.lower() for m in mots}
+    for a in ajouts:
+        a = a.strip()
+        if a and a.lower() not in vus:
+            mots.append(a)
+            vus.add(a.lower())
+    return " ".join(mots)
+
+
+def regles_officielles(c):
+    """Hashtags et mentions exigés par la campagne, lus dans ses règles officielles Content Rewards."""
+    cid = cr_id_de(c)
+    if not cid:
+        return None
+    det = http(f"{CR}/api/campaign/campaigns/{cid}", timeout=30).get("data") or {}
+    cap = (((det.get("configuration") or {}).get("rules") or {}).get("caption") or {})
+    tags = ["#" + t.lstrip("#") for t in cap.get("hashtags") or [] if t.strip("# ")]
+    ments = ["@" + t.lstrip("@") for t in cap.get("mentions") or [] if t.strip("@ ")]
+    return {"hashtags": fusion(c.get("hashtags") or "#shorts", tags), "mentions": fusion(c.get("mentions"), ments)}
+
+
 def preparer_campagnes(plan):
     """Pour chaque campagne branchée : règles (mentions, hashtags) lues par l'IA, puis nouvelles vidéos sources."""
     for c in plan["campagnes"]:
         if not c.get("actif"):
             continue
+        # règles officielles (hashtags / mentions obligatoires) : sinon le clip est rejeté à la soumission
+        try:
+            r = regles_officielles(c)
+            if r and (r["hashtags"] != (c.get("hashtags") or "") or r["mentions"] != (c.get("mentions") or "")):
+                maj("c_campagnes", c["id"], **r)
+                c.update(r)
+                log(f"  règles de {c['nom']} : {r['hashtags']} {r['mentions']}")
+        except Exception as e:
+            log("règles officielles", c.get("nom"), str(e)[:150])
         champs = {}
         if c.get("cr_id") and not c.get("consigne") and GEM:
             try:
@@ -741,7 +782,8 @@ Description : {det.get('description')}
 Réponds en JSON : {{"mentions": "@comptes à mentionner obligatoirement (ou vide)", "hashtags": "#hashtags obligatoires séparés par des espaces (inclure #shorts)",
 "consigne": "1 ou 2 lignes en français à mettre dans la description (appel à l'action demandé par la marque, ou vide)",
 "sources": ["liens vers les vidéos à découper si la description en donne (YouTube, Google Drive, Dropbox), sinon liste vide"]}}""", 0.2)
-                champs = {"mentions": r.get("mentions", "")[:300], "hashtags": (r.get("hashtags") or "#shorts")[:300],
+                champs = {"mentions": fusion(c.get("mentions"), re.findall(r"@[\w.]+", r.get("mentions") or ""))[:300],
+                          "hashtags": fusion(c.get("hashtags") or "#shorts", re.findall(r"#\w+", r.get("hashtags") or ""))[:300],
                           "consigne": (r.get("consigne") or " ")[:500]}
                 if r.get("sources") and not c.get("sources_auto"):
                     champs["sources_auto"] = "\n".join(r["sources"][:5])
@@ -905,10 +947,34 @@ def youtube(compte):
     return build("youtube", "v3", credentials=cr, cache_discovery=False)
 
 
+NTFY = os.environ.get("NTFY_TOPIC", "").strip()  # sinon : réglage « ntfy_topic » du tableau de bord
+
+
+def notifier_soumission(v, camp, url):
+    """Notification iPhone (appli ntfy) : un clip de campagne vient d'être publié, il reste 30 min pour le soumettre.
+    Toucher la notification lance le raccourci iPhone « Clipio » : il copie le lien du clip et ouvre la campagne."""
+    if not NTFY:
+        return
+    lien = camp.get("lien") if "contentrewards.com" in (camp.get("lien") or "") else f"{CR}/c/submissions"
+    raccourci = "shortcuts://run-shortcut?" + urllib.parse.urlencode(
+        {"name": "Clipio", "input": "text", "text": f"{url} {lien}"}, quote_via=urllib.parse.quote)
+    try:
+        http("https://ntfy.sh/", {
+            "topic": NTFY, "title": f"À soumettre avant {(dt.datetime.now(PARIS) + dt.timedelta(minutes=30)):%H:%M}",
+            "message": f"{camp.get('nom') or 'Campagne'}\n{(v.get('titre') or '')[:80]}\n{url}",
+            "click": raccourci, "priority": 5, "tags": ["moneybag"],
+            "actions": [{"action": "view", "label": "Ouvrir la campagne", "url": lien}]}, timeout=20)
+    except Exception as e:
+        log("notification", str(e)[:150])
+
+
 def publier(plan):
     from googleapiclient.http import MediaFileUpload
     from googleapiclient.errors import HttpError
     comptes = {c["id"]: c for c in plan["comptes"]}
+    campagnes = {c["id"]: c for c in plan.get("campagnes", [])}
+    global NTFY
+    NTFY = NTFY or (plan.get("reglages") or {}).get("ntfy_topic", "").strip()
     auj = dt.date.today().isoformat()
     clients = {}
     enfants = {n["id"] for n in plan.get("niches", []) if n.get("style") == "enfants"}
@@ -929,9 +995,16 @@ def publier(plan):
             titre = v["titre"] or "Short"
             if "#shorts" not in titre.lower() and len(titre) < 90:
                 titre += " #Shorts"
-            tags = [t.strip("#") for t in (v.get("hashtags") or "").split() if t.startswith("#")][:12]
+            camp = campagnes.get(v.get("campagne")) or {}
+            desc = v.get("description") or ""
+            # règles de la campagne appliquées même aux clips fabriqués avant leur mise à jour
+            manque = [m for m in (camp.get("mentions") or "").split() if m.lower() not in desc.lower()]
+            if manque:
+                desc = (desc + "\n" + " ".join(manque)).strip()
+            hashtags = fusion(v.get("hashtags") or "#shorts", (camp.get("hashtags") or "").split())
+            tags = [t.strip("#") for t in hashtags.split() if t.startswith("#")][:12]
             corps = {"paidProductPlacementDetails": {"hasPaidProductPlacement": bool(v.get("campagne"))},
-                     "snippet": {"title": titre[:100], "description": ((v.get("description") or "") + "\n\n" + (v.get("hashtags") or "")).strip()[:4900],
+                     "snippet": {"title": titre[:100], "description": (desc + "\n\n" + hashtags).strip()[:4900],
                                  "tags": tags, "categoryId": "24", "defaultLanguage": "fr"},
                      "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": v.get("niche") in enfants}}
             try:
@@ -943,8 +1016,11 @@ def publier(plan):
                 corps.pop("paidProductPlacementDetails", None)  # champ refusé : on publie sans
                 r = yt.videos().insert(part="snippet,status", body=corps,
                                        media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
-            maj("c_videos", v["id"], statut="publie", ext_id=r["id"], url_pub=f"https://youtube.com/shorts/{r['id']}",
+            url = f"https://youtube.com/shorts/{r['id']}"
+            maj("c_videos", v["id"], statut="publie", ext_id=r["id"], url_pub=url,
                 publie=dt.datetime.now(dt.timezone.utc).isoformat(), erreur=None)
+            if v.get("campagne"):
+                notifier_soumission(v, camp, url)
             c["faits"] = int(c.get("faits") or 0) + 1
             maj("c_comptes", c["id"], jour=auj, faits=c["faits"])
             log(f"  publié sur {c['nom']} : {r['id']}")
