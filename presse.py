@@ -72,12 +72,12 @@ JOURNAL_DEBUT, JOURNAL_HEURE, JOURNAL_FIN = 17.5, 20, 2  # fin : 2 h du matin le
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
 T = {
-    "fr": {"flash": "FLASH INFO", "journal": "LE JOURNAL", "illus": "Images d'illustration", "sources": "Sources", "source": "Source",
+    "fr": {"flash": "FLASH INFO", "journal": "LE JOURNAL", "illus": "Images d'illustration", "sources": "Sources", "source": "Source", "dp": " :",
            "matin": "MATIN", "midi": "MIDI", "soir": "SOIR", "monde": "MONDE", "titres": "Les titres",
            "fin_flash": "Abonnez-vous pour ne pas rater le prochain flash.",
            "vers_monde": "On passe maintenant à l'actualité dans le monde.",
            "note": "Texte rédigé avec l'aide de l'IA à partir des dépêches citées, voix de synthèse, images d'illustration."},
-    "en": {"flash": "NEWS FLASH", "journal": "EVENING NEWS", "illus": "Illustrative footage", "sources": "Sources", "source": "Source",
+    "en": {"flash": "NEWS FLASH", "journal": "EVENING NEWS", "illus": "Illustrative footage", "sources": "Sources", "source": "Source", "dp": ":",
            "matin": "MORNING", "midi": "MIDDAY", "soir": "EVENING", "monde": "WORLD", "titres": "Tonight's headlines",
            "fin_flash": "Subscribe so you don't miss the next update.",
            "vers_monde": "Now, the news from around the world.",
@@ -524,7 +524,7 @@ def carte_journal(p, sujet, jour, f_fixe, f_carte):
     d.rectangle((80, y - 54, 80 + d.textlength(rub, font=pr) + 40, y), fill=(255, 255, 255) if sujet["zone"] == "monde" else p["accent"])
     d.text((100, y - 27), rub, font=pr, fill=ENCRE, anchor="lm")
     larg = max(max(d.textlength(l, font=pol) for l in lignes) + 90, 620)
-    src = f"{t['sources'] if len({q['source'] for q in sujet['deps']}) > 1 else t['source']} : {noms_sources(sujet['deps'], 4)}"
+    src = f"{t['sources'] if len({q['source'] for q in sujet['deps']}) > 1 else t['source']}{t['dp']} {noms_sources(sujet['deps'], 4)}"
     ps = police(MOYEN, 28)
     larg = max(larg, d.textlength(src, font=ps) + 90)
     d.rectangle((80, y, 80 + larg, y + h), fill=ENCRE + (236,))
@@ -608,12 +608,20 @@ AILLEURS = re.compile(r"\busa?\b|america|united states|washington|new york|manha
                       r"kremlin|ukrain|india|delhi|mumbai|pakistan|bangladesh|sri lanka|china|chinese|beijing|shanghai|hong kong|taiwan|japan|tokyo|osaka|kyoto|korea|seoul|"
                       r"vietnam|hanoi|saigon|ho chi minh|thai|bangkok|indonesia|bali\b|malaysia|kuala|singapore|philippin|australia|sydney|melbourne|new zealand|dubai|emirates|"
                       r"qatar|saudi|egypt|cairo|moroc|marrakech|algeri|algiers|tunis|kenya|nigeria|south africa|cape town|norway|sweden|stockholm|finland|denmark|iceland", re.I)
-SECOURS = {"politique": ["government building", "city hall", "flags wind"], "économie": ["bank notes", "business district", "stock market"],
-           "justice": ["courthouse", "gavel", "law books"], "santé": ["hospital corridor", "ambulance", "laboratory"], "sport": ["stadium", "football field"],
-           "culture": ["theater", "museum", "library"], "société": ["city street", "train station", "crowd street"], "international": ["world map", "globe", "city skyline"],
-           "environnement": ["forest", "ocean waves", "wind turbines"], "éducation": ["classroom", "school building", "library"],
-           "politics": ["capitol washington", "government building"], "economy": ["bank notes", "business district", "cargo port"], "health": ["hospital corridor", "laboratory"],
-           "society": ["city street", "highway traffic"], "sports": ["stadium"], "world": ["world map", "globe", "city skyline"], "weather": ["storm clouds", "rain"]}
+# jolies images sans rapport avec l'info : gardées seulement si la recherche les demande
+HORS_SUJET = re.compile(r"bird|sparrow|gull|animal|insect|\bbee|butterfly|\bcats?\b|\bdogs?\b|horse|coffee|\bcup|\bmug|\btea\b|food|cook|breakfast|flower|garden|"
+                        r"ferris|carousel|firework|candle|vinyl|turntable|music|guitar|snowfall|holiday|vacation|temple|monaster|castle|cathedral|church", re.I)
+_SOC = ["city traffic", "city street", "train station", "highway traffic", "bridge city", "buildings aerial", "subway train"]
+_ECO = ["business district", "euro money", "container port", "skyscrapers city", "factory industry", "stock market", "warehouse", "office building"]
+_POL = ["government building", "city hall", "flags wind", "documents desk", "typing keyboard", "buildings aerial"]
+_MON = ["earth globe", "world map", "airplane sky", "city night", "ocean aerial", "mountains aerial", "road aerial"]
+_SAN = ["hospital", "laboratory", "ambulance", "medicine pills", "microscope"]
+_JUS = ["courthouse", "gavel", "law books", "police car", "documents desk"]
+SECOURS = {"politique": _POL, "politics": ["capitol washington"] + _POL, "économie": _ECO, "economie": _ECO, "economy": ["dollar money"] + _ECO, "justice": _JUS,
+           "santé": _SAN, "sante": _SAN, "health": _SAN, "sport": ["stadium", "football field", "running track"], "sports": ["stadium", "football field"],
+           "culture": ["theater", "museum", "library", "cinema"], "société": _SOC, "societe": _SOC, "society": _SOC, "international": _MON, "world": _MON,
+           "environnement": ["storm clouds", "forest aerial", "wind turbines", "ocean waves", "river aerial"], "weather": ["storm clouds", "rain street", "ocean waves"],
+           "éducation": ["classroom", "library", "school building", "books library"], "education": ["classroom", "library", "school building"]}
 _BANQUE = {}
 
 
@@ -624,16 +632,17 @@ def _pixabay(q, permis=""):
     cle, out = os.environ.get("PIXABAY_KEY"), []
     if cle:
         try:
-            u = urllib.parse.urlencode({"key": cle, "q": q[:90], "video_type": "film", "safesearch": "true", "per_page": 40})
-            utiles = [m[:6].lower() for m in q.split() if len(m) > 2]
+            u = urllib.parse.urlencode({"key": cle, "q": q[:90], "video_type": "film", "safesearch": "true", "per_page": 80})
+            utiles = [m.lower().rstrip("s") for m in q.split() if len(m) > 2]
             for h in C.http("https://pixabay.com/api/videos/?" + u, timeout=40).get("hits") or []:
                 tags = (h.get("tags") or "").lower()
-                nb = sum(1 for m in utiles if m in tags)
+                complet = all(re.search(r"\b" + re.escape(m), tags) for m in utiles)  # tous les mots de la recherche, pas un sur deux
+                hors = [m.group(0) for m in HORS_SUJET.finditer(tags) if m.group(0).strip().lower() not in q.lower()]
                 v = h["videos"].get("large") or {}
                 v = v if v.get("url") and (v.get("height") or 0) <= 2200 else h["videos"].get("medium") or {}
                 ailleurs = [m.group(0).lower() for m in AILLEURS.finditer(tags) if m.group(0).lower() not in f"{q} {permis}".lower()]
-                if nb and v.get("url") and not ailleurs and not INTERDIT.search(tags):
-                    out.append((-nb, len(out), h["id"], h.get("duration") or 0, v["url"]))
+                if complet and utiles and v.get("url") and not ailleurs and not hors and not INTERDIT.search(tags):
+                    out.append((0, len(out), h["id"], h.get("duration") or 0, v["url"], tags))
         except Exception as e:
             C.log("  Pixabay", str(e)[:100])
             return []
@@ -645,8 +654,7 @@ def _prendre(q, f, graine, dd, deja, permis=""):
     l = [x for x in _pixabay(q, permis) if x[2] not in deja and x[3] >= min(dd, 5)]
     if not l:
         return False
-    meilleur = l[0][0]
-    x = random.Random(graine).choice([y for y in l if y[0] == meilleur][:6])
+    x = random.Random(graine).choice(l[:8])
     deja.add(x[2])
     try:
         open(f, "wb").write(C.http(x[4], timeout=120, brut=True))
@@ -660,7 +668,8 @@ def visuel(mots, d, k, graine, dd, deja, decor, rubrique="", permis=""):
     """Vidéo d'illustration générique : la recherche précise, sinon le thème de la rubrique, sinon le pays."""
     v = f"{d}/m{k}.mp4"
     mots = re.sub(r"[^\w\s]", " ", mots or "").strip()
-    secours = SECOURS.get(str(rubrique).lower().strip(), []) if mots else []
+    secours = list(SECOURS.get(str(rubrique).lower().strip(), _SOC)) if mots else []
+    random.Random(graine).shuffle(secours)  # varie les plans d'un sujet à l'autre
     for q in dict.fromkeys([m for m in (mots, " ".join(mots.split()[:2])) if m] + secours + decor):
         if _prendre(q, v, graine, dd, deja, permis):
             return v, "video"
@@ -895,7 +904,7 @@ def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
             if x.get("sujet") is not None:
                 lignes.append(f"{int(x['t'] // 60):02d}:{int(x['t'] % 60):02d} {sujets[x['sujet']]['bandeau']}")
         lignes.append("")
-    lignes.append(t["sources"] + " :")
+    lignes.append(t["sources"] + t["dp"])
     vus = set()
     for x in sujets:
         for q in x["deps"][:2 if journal else 3]:
