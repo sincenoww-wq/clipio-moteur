@@ -1,1 +1,1 @@
-python3 test/images.py
+python3 test/essai.py presse_us

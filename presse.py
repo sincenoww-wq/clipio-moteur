@@ -48,7 +48,7 @@ PAYS = {
     },
     "us": {
         "nom": "United States", "etiquette": "USA", "fuseau": "America/New_York", "langue": "en",
-        "voix_flash": "en-US-AndrewMultilingualNeural", "voix_journal": "en-US-AvaMultilingualNeural",
+        "voix_flash": "en-US-GuyNeural", "voix_journal": "en-US-AvaMultilingualNeural",
         "accent": (255, 196, 61), "fond": (18, 22, 46), "lieux": "usa us america united states washington new york manhattan brooklyn chicago los angeles california texas miami capitol", "decor": ["washington capitol", "new york city", "american flag"],
         "national": [("NPR", "https://feeds.npr.org/1001/rss.xml"), ("NPR", "https://feeds.npr.org/1003/rss.xml"),
                      ("CBS News", "https://www.cbsnews.com/latest/rss/us"), ("ABC News", "https://abcnews.go.com/abcnews/usheadlines"),
@@ -164,6 +164,7 @@ def depeches(flux, heures, maxi):
 MODELES = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-helium", "gemini-3-flash-preview",
            "gemini-flash-lite-latest", "gemini-3.1-flash-lite"]
 _EPUISES = set()
+_RATES = {}
 
 
 def gemini(consigne, temperature):
@@ -174,7 +175,7 @@ def gemini(consigne, temperature):
                 if m in _EPUISES:
                     break
                 try:
-                    d = C.http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", corps, {"x-goog-api-key": C.GEM}, timeout=150)
+                    d = C.http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", corps, {"x-goog-api-key": C.GEM}, timeout=120)
                     txt = "".join(q.get("text", "") for q in d["candidates"][0]["content"]["parts"] if not q.get("thought"))
                     r = json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
                     C.log(f"  IA : {m}")
@@ -188,9 +189,15 @@ def gemini(consigne, temperature):
                         time.sleep(min(delai + 1, 60))
                     else:
                         time.sleep(6)
-                except Exception as e:
+                        _RATES[m] = _RATES.get(m, 0) + 1
+                except Exception as e:  # trop lent ou réponse illisible
                     C.log(f"  IA {m} : {str(e)[:80]}")
+                    _RATES[m] = _RATES.get(m, 0) + (2 if "timed out" in str(e) else 1)
+                    if _RATES[m] >= 4 or "timed out" in str(e):
+                        _EPUISES.add(m)
                     break
+                if _RATES.get(m, 0) >= 4 and "lite" not in m:
+                    _EPUISES.add(m)  # serveur surchargé : on ne perd plus de temps dessus pendant ce tour
         time.sleep(30)
     raise RuntimeError("IA gratuite indisponible pour l'instant")
 
@@ -377,6 +384,9 @@ Réponds uniquement en JSON : [{{"sujet": 0, "verdict": "ok" | "corrige" | "reje
 
 
 # ---------------------------------------------------------------- voix
+SECOURS_VOIX = {"fr": ["fr-FR-HenriNeural", "fr-FR-DeniseNeural"], "en": ["en-US-GuyNeural", "en-US-JennyNeural", "en-US-AriaNeural"]}
+
+
 async def _parler(texte, voix, vitesse, f):
     import edge_tts
     try:
@@ -607,10 +617,12 @@ AILLEURS = re.compile(r"\busa?\b|america|united states|washington|new york|manha
                       r"belgi|brussels|switzerland|swiss|austria|vienna|czech|prague|poland|warsaw|hungar|budapest|roman|greece|greek|athens|turk|istanbul|russia|moscow|"
                       r"kremlin|ukrain|india|delhi|mumbai|pakistan|bangladesh|sri lanka|china|chinese|beijing|shanghai|hong kong|taiwan|japan|tokyo|osaka|kyoto|korea|seoul|"
                       r"vietnam|hanoi|saigon|ho chi minh|thai|bangkok|indonesia|bali\b|malaysia|kuala|singapore|philippin|australia|sydney|melbourne|new zealand|dubai|emirates|"
-                      r"qatar|saudi|egypt|cairo|moroc|marrakech|algeri|algiers|tunis|kenya|nigeria|south africa|cape town|norway|sweden|stockholm|finland|denmark|iceland", re.I)
+                      r"qatar|saudi|egypt|cairo|moroc|marrakech|algeri|algiers|tunis|kenya|nigeria|south africa|cape town|norway|sweden|stockholm|finland|denmark|iceland|sofia|"
+                      r"bulgari|serbia|croatia|fiji|puerto|edinburgh|nepal|tibet|montreal|philadelphia|arizona", re.I)
 # jolies images sans rapport avec l'info : gardées seulement si la recherche les demande
 HORS_SUJET = re.compile(r"bird|sparrow|gull|animal|insect|\bbee|butterfly|\bcats?\b|\bdogs?\b|horse|coffee|\bcup|\bmug|\btea\b|food|cook|breakfast|flower|garden|"
-                        r"ferris|carousel|firework|candle|vinyl|turntable|music|guitar|snowfall|holiday|vacation|temple|monaster|castle|cathedral|church", re.I)
+                        r"ferris|carousel|firework|candle|vinyl|turntable|music|guitar|snowfall|holiday|vacation|temple|monaster|castle|cathedral|church|skull|"
+                        r"skelet|\bcow|cattle|lifeguard|abandon|\bruin|urbex|cycling|bicycle|classic car|smash|piggy|comics|jellyfish", re.I)
 _SOC = ["city traffic", "city street", "train station", "highway traffic", "bridge city", "buildings aerial", "subway train"]
 _ECO = ["business district", "euro money", "container port", "skyscrapers city", "factory industry", "stock market", "warehouse", "office building"]
 _POL = ["government building", "city hall", "flags wind", "documents desk", "typing keyboard", "buildings aerial"]
@@ -741,9 +753,18 @@ def assembler(plans, d, vid, W, H, p):
     """plans = liste de {texte, voix, vitesse, pause, fond, images, ...} -> vidéo finale + instants de départ."""
     for k, x in enumerate(plans):
         x["mp3"] = f"{d}/v{k}.mp3"
-    with cf.ThreadPoolExecutor(4) as ex:
-        for x, (dd, mots) in zip(plans, ex.map(lambda x: dire(x["texte"], x["voix"], x["vitesse"], x["mp3"]), plans)):
-            x["mots"], x["N"] = mots, max(12, round((dd + x["pause"]) * FPS + 0.499))
+    voix = list(dict.fromkeys([plans[0]["voix"]] + SECOURS_VOIX[p["langue"]]))
+    for i, vx in enumerate(voix):  # une seule voix par vidéo : si elle tombe en panne, on relit tout avec la suivante
+        try:
+            with cf.ThreadPoolExecutor(2) as ex:
+                lus = list(ex.map(lambda x: dire(x["texte"], vx, x["vitesse"], x["mp3"]), plans))
+            break
+        except Exception as e:
+            C.log(f"  voix {vx} en panne : {str(e)[:60]}")
+            if i == len(voix) - 1:
+                raise
+    for x, (dd, mots) in zip(plans, lus):
+        x["mots"], x["N"] = mots, max(12, round((dd + x["pause"]) * FPS + 0.499))
     total = sum(x["N"] for x in plans) / FPS
     t = 0.0
     for x in plans:
