@@ -15,6 +15,7 @@ import random
 import re
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -124,7 +125,7 @@ def _flux(source, url):
             continue
         titre, resume, corps = _texte(ch.get("title")), _texte(ch.get("description")), _texte(ch.get("encoded"))
         if titre:
-            out.append({"source": source, "titre": titre, "texte": (corps if len(corps) > len(resume) else resume)[:1100],
+            out.append({"source": source, "titre": titre, "texte": (corps if len(corps) > len(resume) else resume)[:1700],
                         "lien": (ch.get("link") or "").strip(), "quand": quand})
     return out
 
@@ -172,48 +173,60 @@ def _bloc(deps, debut=0):
     return "\n".join(f"[{i + debut}] ({d['source']}, {d['quand']:%d/%m %H:%M} UTC) {d['titre']} — {d['texte']}" for i, d in enumerate(deps))
 
 
-def rediger(p, journal, nat, monde, deja, jour):
+def rediger(p, genre, deps, deja, jour, combien):
+    """genre : flash, national ou monde."""
     langue = "français" if p["langue"] == "fr" else "anglais américain (American English)"
-    n0 = len(nat)
-    if journal:
-        forme = f"""Tu prépares le journal télévisé du soir ({date_longue(jour, 'fr')}) sur l'actualité en {p['nom']}, puis dans le monde.
-- 6 à 8 sujets « national » (dépêches 0 à {n0 - 1}, uniquement des sujets qui concernent {p['nom']}), du plus important au plus léger, thèmes variés.
-- puis 4 sujets « monde » (dépêches {n0} et suivantes), importants et de régions différentes, sans répéter un sujet national.
-- Chaque sujet : 3 à 5 phrases de 12 à 24 mots, qui répondent à qui, quoi, où, quand, et la suite attendue si la dépêche la donne. Si la dépêche est pauvre, fais plus court, n'invente rien."""
-    else:
+    if genre == "flash":
         forme = f"""Tu prépares un flash info vertical de 45 secondes sur l'actualité en {p['nom']}.
-- Exactement 4 sujets « national » (uniquement des sujets qui concernent {p['nom']}), le plus fort en premier, thèmes variés. Le 4e est une réserve.
-- Chaque sujet : 2 phrases de 10 à 18 mots. La 1re phrase donne directement l'information la plus forte, sans formule d'introduction."""
+- Exactement 5 sujets qui concernent {p['nom']}, le plus fort en premier, thèmes variés (les 2 derniers sont des réserves).
+- Chaque sujet : 2 phrases de 10 à 18 mots. La 1re donne directement l'information la plus forte, sans formule d'introduction."""
+    else:
+        ou = f"en {p['nom']}, uniquement des sujets qui concernent {p['nom']}" if genre == "national" else \
+            f"dans le monde, hors {p['nom']}, dans des régions différentes"
+        forme = f"""Tu prépares la partie « {genre} » du journal du soir ({date_longue(jour, 'fr')}) : l'actualité {ou}.
+- {combien} sujets, du plus important au plus léger, thèmes variés : politique, économie, société, justice, santé, éducation, environnement, culture, sport.
+- Le 1er sujet est développé en 5 à 6 phrases. Les autres en 3 à 5 phrases. Chaque phrase fait 14 à 24 mots.
+- Regroupe TOUTES les dépêches qui parlent du même fait et utilise les détails de chacune : qui, quoi, où, quand, combien, réactions, suite attendue.
+- Une dépêche pauvre donne un sujet de 2 phrases : ne meuble jamais."""
     s = C.gemini(f"""Tu es rédacteur en chef d'une chaîne d'information. Tu écris en {langue}.
 {forme}
 {REGLES}
-Sujets déjà traités dans nos dernières éditions, à ne pas reprendre sauf élément vraiment nouveau : {' ; '.join(deja[-30:]) or 'aucun'}.
+Sujets déjà traités dans nos dernières éditions, à ne pas reprendre sauf élément vraiment nouveau : {' ; '.join(deja[-40:]) or 'aucun'}.
 
-DÉPÊCHES NATIONALES
-{_bloc(nat)}
-{("DÉPÊCHES MONDE" + chr(10) + _bloc(monde, n0)) if journal else ""}
+DÉPÊCHES
+{_bloc(deps)}
 
 Réponds uniquement en JSON (textes en {langue}) :
-{{"sujets": [{{"zone": "national" ou "monde", "ids": [numéros des dépêches utilisées, toutes celles qui parlent du même fait],
-"rubrique": "1 mot : politique, économie, société, justice, santé, sport, culture, international…",
-"bandeau": "titre factuel de 6 à 9 mots, 58 caractères max, sans point final",
+{{"sujets": [{{"ids": [numéros des dépêches utilisées],
+"rubrique": "1 mot parmi : {'politics, economy, society, justice, health, sports, culture, weather, world' if p['langue'] == 'en' else 'politique, économie, société, justice, santé, sport, culture, éducation, environnement, international'}",
+"bandeau": "titre factuel de 6 à 9 mots avec un verbe, 58 caractères max, sans point final",
 "phrases": ["..."],
-"recherches": ["pour chaque phrase, 2 mots-clés en anglais pour trouver une vidéo d'illustration neutre et générique : un lieu, un objet, une activité (ex : parliament building, hospital corridor, bank notes, train station). Jamais de violence, d'accident, d'arme, de personne connue"]}}],
-"titre": "titre YouTube factuel de 60 caractères max qui résume {'les 2 sujets principaux' if journal else 'le 1er sujet'}, sans exagération ni emoji",
-"resume": "2 phrases neutres pour la description"}}""", 0.3)
+"recherches": ["pour chaque phrase, 2 mots en anglais : un lieu, un objet ou un paysage qu'une banque de vidéos possède forcément (ex : parliament building, storm clouds, prison, cargo port, bank notes, train station, courthouse). Jamais de personne, de violence, d'accident ni d'idée abstraite"]}}],
+"titre": "titre YouTube factuel de 60 caractères max qui cite les 2 sujets principaux, sans les mots journal, flash ou info, sans date, sans exagération ni emoji",
+"resume": "2 phrases neutres qui résument les principaux faits"}}""", 0.3)
     if isinstance(s, list):
         s = {"sujets": s}
-    tout = nat + monde
     bons = []
     for x in s.get("sujets") or []:
-        ids = [int(i) for i in x.get("ids") or [] if str(i).isdigit() and int(i) < len(tout)]
-        ph = [re.sub(r"\s+", " ", str(q)).strip() for q in x.get("phrases") or [] if str(q).strip()]
+        ids = [int(i) for i in x.get("ids") or [] if str(i).isdigit() and int(i) < len(deps)]
+        ph = [normaliser(q, p["langue"]) for q in x.get("phrases") or [] if str(q).strip()]
         if ids and ph and x.get("bandeau"):
-            x.update(ids=ids, phrases=ph, deps=[tout[i] for i in ids], zone="monde" if x.get("zone") == "monde" else "national")
-            x["recherches"] = [str(r) for r in (x.get("recherches") or [])][:len(ph)]
+            x.update(ids=ids, phrases=ph, bandeau=normaliser(x["bandeau"], p["langue"]).rstrip("."), deps=[deps[i] for i in ids],
+                     zone="monde" if genre == "monde" else "national")
+            x["recherches"] = [str(q) for q in (x.get("recherches") or [])][:len(ph)]
             bons.append(x)
     s["sujets"] = bons
     return s
+
+
+def normaliser(q, langue):
+    """Écriture lisible à l'écran et bien prononcée : « 91.606 » se lit sinon « 91 virgule 606 »."""
+    q = re.sub(r"\s+", " ", str(q)).strip()
+    if langue == "fr":
+        q = re.sub(r"(?<=\d)[.\u00a0\u202f](?=\d{3}(?!\d))", " ", q)
+        q = re.sub(r"\bDA\b", "dinars", q)
+        q = re.sub(r"(milliards?|millions?) dinars", r"\1 de dinars", q)
+    return q
 
 
 def _nombres(t):
@@ -223,6 +236,38 @@ def _nombres(t):
         n = re.sub(r"[.,](?=\d{3}(?:\D|$))", "", n).replace(",", ".")
         out.add(n.rstrip("0").rstrip(".") if "." in n else n)
     return out
+
+
+UNITES = {"un": 1, "une": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6, "sept": 7, "huit": 8, "neuf": 9, "dix": 10, "onze": 11,
+          "douze": 12, "treize": 13, "quatorze": 14, "quinze": 15, "seize": 16, "vingt": 20, "vingts": 20, "trente": 30, "quarante": 40,
+          "cinquante": 50, "soixante": 60, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+          "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+          "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+CENTAINES, MILLIERS = {"cent", "cents", "hundred"}, {"mille", "thousand"}
+
+
+def nombres_en_mots(t):
+    """« soixante-trois départements » -> {63} : un nombre écrit en lettres est contrôlé comme les autres."""
+    out, total, cours, actif = set(), 0, 0, False
+    for m in re.findall(r"[a-zà-ÿ]+|[^\sa-zà-ÿ-]+", t.lower()) + ["."]:
+        if m in UNITES:
+            v = UNITES[m]
+            cours = cours - 4 + 80 if m.startswith("vingt") and cours % 100 == 4 else cours + v
+            actif = True
+        elif m in CENTAINES:
+            cours, actif = max(1, cours) * 100, True
+        elif m in MILLIERS:
+            total, cours, actif = total + max(1, cours) * 1000, 0, True
+        elif m in ("et", "and") and actif:
+            continue
+        elif actif:
+            out.add(total + cours)
+            total, cours, actif = 0, 0, False
+    return out
+
+
+JUGEMENT = re.compile(r"\b(majeure?s?|historiques?|inédite?s?|spectaculaires?|dramatiques?|escalad\w*|heureusement|malheureusement|hélas|remarquables?|"
+                      r"exceptionnel\w*|scandal\w*|polémiques?|unprecedented|historic|dramatic|escalation|shocking|controversial|massive|stunning)\b", re.I)
 
 
 def _en_lettres(t):
@@ -246,7 +291,7 @@ def controler(p, sujets, jour):
                        "\nTexte à vérifier :\n" + json.dumps({"bandeau": x["bandeau"], "phrases": x["phrases"]}, ensure_ascii=False)
                        for k, x in enumerate(sujets))
     r = C.gemini(f"""Tu es vérificateur dans une rédaction. Pour chaque sujet, compare le texte à ses sources, mot à mot.
-Refuse ou corrige : fait absent des sources, cause ou conséquence ajoutée, nom, fonction, lieu, date ou chiffre différent, accusation présentée comme un fait établi,
+Refuse ou corrige : fait absent des sources, cause ou conséquence ajoutée, nom, fonction, lieu, date ou chiffre différent, commentaire ou mise en perspective, accusation présentée comme un fait établi,
 avis ou adjectif de jugement, nom d'un mineur, d'une victime ou d'un particulier.
 Garde le même nombre de phrases quand c'est possible, la même langue, et des phrases orales. Une phrase impossible à corriger devient "".
 
@@ -264,16 +309,18 @@ Réponds uniquement en JSON : [{{"sujet": 0, "verdict": "ok" | "corrige" | "reje
             C.log(f"  retiré : {x['bandeau']} ({(v or {}).get('raison', 'non vérifié')})")
             continue
         if v["verdict"] == "corrige" and v.get("phrases"):
-            x["phrases"] = [str(q).strip() for q in v["phrases"]]
-            x["bandeau"] = v.get("bandeau") or x["bandeau"]
+            x["phrases"] = [normaliser(q, p["langue"]) for q in v["phrases"]]
+            x["bandeau"] = normaliser(v.get("bandeau") or x["bandeau"], p["langue"]).rstrip(".")
         source = " ".join(f"{d['titre']} {d['texte']} {d['quand']:%d %Y}" for d in x["deps"])
-        permis = _nombres(source) | _en_lettres(source) | {str(jour.year), str(jour.day)}
+        permis = _nombres(source) | _en_lettres(source) | {str(n) for n in nombres_en_mots(source)} | {str(jour.year), str(jour.day)}
+        bas = source.lower()
         rech = x["recherches"] + [""] * len(x["phrases"])
         gardees = []
         for q, m in zip(x["phrases"], rech):
-            inconnus = _nombres(q) - permis
-            if inconnus:
-                C.log(f"  phrase retirée, chiffre absent de la source {sorted(inconnus)} : {q[:80]}")
+            inconnus = (_nombres(q) | {str(n) for n in nombres_en_mots(q) if n > 12}) - permis
+            avis = [m.group(0) for m in JUGEMENT.finditer(q) if m.group(0).lower()[:6] not in bas]
+            if inconnus or avis:
+                C.log(f"  phrase retirée ({'chiffre absent de la source' if inconnus else 'jugement'} {sorted(inconnus) or avis}) : {q[:80]}")
             elif q:
                 gardees.append((q, m))
         if _nombres(x["bandeau"]) - permis or not gardees or (len(x["phrases"]) > 1 and len(gardees) < 2):
@@ -485,7 +532,7 @@ def miniature(p, jour, sujets, fond, f):
     from PIL import Image, ImageDraw, ImageFilter
     t = T[p["langue"]]
     try:
-        im = Image.open(fond).convert("RGB").resize((1280, 720)).filter(ImageFilter.GaussianBlur(3))
+        im = Image.open(fond).convert("RGB").resize((1280, 720)).filter(ImageFilter.GaussianBlur(2))
     except Exception:
         im = Image.new("RGB", (1280, 720), p["fond"])
     im = Image.blend(im, Image.new("RGB", (1280, 720), p["fond"]), 0.62)
@@ -506,18 +553,64 @@ def miniature(p, jour, sujets, fond, f):
 
 
 # ---------------------------------------------------------------- montage
-def visuel(mots, d, k, graine, dd, deja, decor):
-    """Vidéo d'illustration générique ; jamais d'image trouvée au hasard d'un moteur de recherche."""
+# jamais dans un sujet d'information : effets, dessins, images générées, et personnes reconnaissables (on croirait voir l'intéressé)
+INTERDIT = re.compile(r"alien|neon|fantasy|abstract|sci-?fi|futur|\b3d\b|render|animat|cartoon|generated|\bai\b|robot|loop|background|wallpaper|green ?screen|chroma|"
+                      r"particle|glitch|hologra|cyberpunk|magic|horror|halloween|christmas|santa|wedding|party|dance|sexy|bikini|toy|game|"
+                      r"\b(wo)?m[ae]n\b|\bboy|\bgirl|child|\bkid|baby|portrait|\bface|model|businessm|businessw|couple|selfie|gun|weapon|blood|corpse", re.I)
+SECOURS = {"politique": ["government building", "city hall", "microphones conference"], "économie": ["bank notes", "business district", "stock market"],
+           "justice": ["courthouse", "gavel", "law books"], "santé": ["hospital corridor", "ambulance", "laboratory"], "sport": ["stadium", "football field"],
+           "culture": ["theater", "museum", "library"], "société": ["city street", "train station", "crowd street"], "international": ["world map", "globe", "city skyline"],
+           "environnement": ["forest", "ocean waves", "wind turbines"], "éducation": ["classroom", "school building", "library"],
+           "politics": ["capitol building", "government building"], "economy": ["bank notes", "business district", "cargo port"], "health": ["hospital corridor", "laboratory"],
+           "society": ["city street", "highway traffic"], "sports": ["stadium"], "world": ["world map", "globe", "city skyline"], "weather": ["storm clouds", "rain"]}
+_BANQUE = {}
+
+
+def _pixabay(q):
+    """Vidéos filmées (pas d'animation) dont les mots-clés correspondent vraiment à la recherche."""
+    if q in _BANQUE:
+        return _BANQUE[q]
+    cle, out = os.environ.get("PIXABAY_KEY"), []
+    if cle:
+        try:
+            u = urllib.parse.urlencode({"key": cle, "q": q[:90], "video_type": "film", "safesearch": "true", "per_page": 40})
+            utiles = [m[:6].lower() for m in q.split() if len(m) > 2]
+            for h in C.http("https://pixabay.com/api/videos/?" + u, timeout=40).get("hits") or []:
+                tags = (h.get("tags") or "").lower()
+                nb = sum(1 for m in utiles if m in tags)
+                v = h["videos"].get("large") or {}
+                v = v if v.get("url") and (v.get("height") or 0) <= 2200 else h["videos"].get("medium") or {}
+                if nb and v.get("url") and not INTERDIT.search(tags):
+                    out.append((-nb, len(out), h["id"], h.get("duration") or 0, v["url"]))
+        except Exception as e:
+            C.log("  Pixabay", str(e)[:100])
+            return []
+    _BANQUE[q] = sorted(out)
+    return _BANQUE[q]
+
+
+def _prendre(q, f, graine, dd, deja):
+    l = [x for x in _pixabay(q) if x[2] not in deja and x[3] >= min(dd, 5)]
+    if not l:
+        return False
+    meilleur = l[0][0]
+    x = random.Random(graine).choice([y for y in l if y[0] == meilleur][:6])
+    deja.add(x[2])
+    try:
+        open(f, "wb").write(C.http(x[4], timeout=120, brut=True))
+        return True
+    except Exception as e:
+        C.log("  téléchargement", str(e)[:80])
+        return False
+
+
+def visuel(mots, d, k, graine, dd, deja, decor, rubrique=""):
+    """Vidéo d'illustration générique : la recherche précise, sinon le thème de la rubrique, sinon le pays."""
     v = f"{d}/m{k}.mp4"
     mots = re.sub(r"[^\w\s]", " ", mots or "").strip()
-    essais = [m for m in (mots, " ".join(mots.split()[:2]), mots.split()[0] if mots else "") if m]
-    for q in dict.fromkeys(essais):
-        if C.video_pixabay(q, v, graine, dd, deja) or C.video_pexels(q, v, graine, dd, deja):
-            return v, "video"
-    if mots and C.image_pixabay(mots, f"{d}/i{k}.jpg", graine):
-        return f"{d}/i{k}.jpg", "image"
-    for q in decor:
-        if C.video_pixabay(q, v, graine + 1, dd, deja):
+    secours = SECOURS.get(str(rubrique).lower().strip(), []) if mots else []
+    for q in dict.fromkeys([m for m in (mots, " ".join(mots.split()[:2])) if m] + secours + decor):
+        if _prendre(q, v, graine, dd, deja):
             return v, "video"
     return None, None
 
@@ -600,9 +693,11 @@ def assembler(plans, d, vid, W, H, p):
     def chercher(k):
         x = plans[k]
         time.sleep((k % 4) * 0.4)
-        return visuel(x.get("fond"), d, k, graine + 7 * k, x["N"] / FPS, deja, p["decor"])
+        return visuel(x.get("fond"), d, k, graine + 7 * k, x["N"] / FPS, deja, p["decor"], x.get("rubrique", ""))
     with cf.ThreadPoolExecutor(4) as ex:
         fonds = list(ex.map(chercher, range(len(plans))))
+    for x, (src, _) in zip(plans, fonds):
+        x["src"] = src
     C.log(f"  visuels : {sum(1 for a, _ in fonds if a)}/{len(plans)} pour {total:.0f} s")
 
     def monter(k):
@@ -635,24 +730,45 @@ def assembler(plans, d, vid, W, H, p):
 # ---------------------------------------------------------------- fabrication
 def preparer_texte(niche, deja, jour):
     p, journal = pays_de(niche["style"]), est_journal(niche["style"])
-    nat = depeches(p["national"], 26 if journal else 14, 60 if journal else 45)
-    monde = depeches(MONDE[p["langue"]], 26, 40) if journal else []
-    if len(nat) < 6:
-        nat = depeches(p["national"], 36, 60)
-    C.log(f"  dépêches : {len(nat)} nationales, {len(monde)} monde")
+
+    def partie(genre, deps, combien, mini):
+        """Rédige, contrôle, et recommence une fois si trop de sujets sont tombés."""
+        meilleur = ({}, [])
+        for essai in range(2):
+            s = rediger(p, genre, deps, deja, jour, combien)
+            surs = controler(p, s["sujets"], jour)
+            C.log(f"  {genre} : {len(s['sujets'])} sujets écrits, {len(surs)} vérifiés")
+            if len(surs) > len(meilleur[1]):
+                meilleur = (s, surs)
+            if len(surs) >= mini:
+                break
+        return meilleur
+
+    if journal:
+        nat = depeches(p["national"], 26, 90)
+        monde = depeches(MONDE[p["langue"]], 26, 60)
+        C.log(f"  dépêches : {len(nat)} nationales, {len(monde)} monde")
+        s, a = partie("national", nat, "9 à 11", 6)
+        try:
+            _, b = partie("monde", monde, "6 à 7", 3)
+        except Exception as e:
+            C.log("  monde", str(e)[:100])
+            b = []
+        vus = {i for x in a for i in (d["lien"] for d in x["deps"])}
+        b = [x for x in b if not vus & {d["lien"] for d in x["deps"]}]
+        if len(a) < 4 or len(a) + len(b) < 6:
+            raise RuntimeError("Pas assez de sujets vérifiés : édition annulée")
+        return p, dict(s, sujets=a + b)
+    nat = depeches(p["national"], 14, 50)
+    if len(nat) < 12:
+        nat = depeches(p["national"], 36, 50)
+    C.log(f"  dépêches : {len(nat)}")
     if len(nat) < 3:
         raise RuntimeError("Pas assez de dépêches récentes")
-    mini = 6 if journal else 2
-    for essai in range(2):
-        s = rediger(p, journal, nat, monde, deja, jour)
-        surs = controler(p, s["sujets"], jour)
-        if len(surs) >= mini:
-            break
-        C.log(f"  seulement {len(surs)} sujet(s) sûr(s), nouvel essai")
-    else:
+    s, a = partie("flash", nat, "5", 3)
+    if len(a) < 2:
         raise RuntimeError("Pas assez de sujets vérifiés : édition annulée")
-    s["sujets"] = [x for x in surs if x["zone"] == "national"] + [x for x in surs if x["zone"] == "monde"] if journal else surs[:3]
-    return p, s
+    return p, dict(s, sujets=a[:3])
 
 
 def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
@@ -685,7 +801,7 @@ def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
             carte_journal(p, x, jour, f"{d}/f{k}.png", f"{d}/c{k}.png")
             for i, q in enumerate(x["phrases"]):
                 der = i == len(x["phrases"]) - 1
-                plans.append(dict(base, texte=q, pause=0.7 if der else 0.22, fond=x["recherches"][i], anime=i == 0, sujet=k if i == 0 else None,
+                plans.append(dict(base, texte=q, pause=0.7 if der else 0.22, fond=x["recherches"][i], rubrique=x.get("rubrique", ""), anime=i == 0, sujet=k if i == 0 else None,
                                   images=[f"{d}/voile.png", f"{d}/f{k}.png", f"{d}/c{k}.png"]))
         carte_pleine(p, "À demain soir" if lg == "fr" else "See you tomorrow", f"{p['nom']}  |  {t['journal'].capitalize()}", f"{d}/fin.png")
         adieu = ("C'était votre journal du soir. Abonnez-vous pour le retrouver chaque soir. Bonne soirée." if lg == "fr"
@@ -696,16 +812,16 @@ def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
         for k, x in enumerate(sujets):
             carte_flash(p, x, k, len(sujets), edition, jour, f"{d}/f{k}.png", f"{d}/c{k}.png")
             for i, q in enumerate(x["phrases"]):
-                plans.append(dict(base, texte=q, pause=0.4 if i == len(x["phrases"]) - 1 else 0.15, fond=x["recherches"][i], anime=i == 0 and k > 0,
+                plans.append(dict(base, texte=q, pause=0.4 if i == len(x["phrases"]) - 1 else 0.15, fond=x["recherches"][i], rubrique=x.get("rubrique", ""), anime=i == 0 and k > 0,
                                   sujet=k if i == 0 else None, images=[f"{d}/voile.png", f"{d}/f{k}.png", f"{d}/c{k}.png"]))
         plans.append(dict(base, texte=t["fin_flash"], pause=0.3, fond=p["decor"][0], images=[f"{d}/voile.png", f"{d}/f{len(sujets) - 1}.png"]))
     C.log(f"  texte : {len(sujets)} sujets, {sum(len(x['texte'].split()) for x in plans)} mots")
     sortie, total = assembler(plans, d, vid, W, H, p)
     mini = f"{d}/{vid}.jpg"
     if journal:
-        prem = next(x["t"] for x in plans if x.get("sujet") == 0)
+        prem = next((x["src"] for x in plans if x.get("sujet") == 0), None) or plans[0]["src"]
         try:
-            C.ffmpeg("-ss", f"{prem + 1.5:.2f}", "-i", f"{sortie}", "-frames:v", "1", f"{d}/fond.jpg")
+            C.ffmpeg("-ss", "1", "-i", prem, "-frames:v", "1", "-vf", "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720", f"{d}/fond.jpg")
         except Exception:
             pass
         miniature(p, jour, sujets, f"{d}/fond.jpg", mini)
