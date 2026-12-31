@@ -1,1 +1,1 @@
-journal_fr presse_fr presse_dz journal_us
+journal_us journal_dz presse_us presse_fr

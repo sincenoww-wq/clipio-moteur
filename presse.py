@@ -30,7 +30,7 @@ PAYS = {
     "fr": {
         "nom": "France", "etiquette": "FRANCE", "fuseau": "Europe/Paris", "langue": "fr",
         "voix_flash": "fr-FR-HenriNeural", "voix_journal": "fr-FR-VivienneMultilingualNeural",
-        "accent": (255, 92, 72), "fond": (15, 24, 58), "decor": ["paris city night", "paris street", "france flag"],
+        "accent": (255, 92, 72), "fond": (15, 24, 58), "lieux": "france french paris marseille lyon", "decor": ["paris city", "paris night", "france flag"],
         "national": [("franceinfo", "https://www.francetvinfo.fr/titres.rss"), ("franceinfo", "https://www.francetvinfo.fr/france.rss"),
                      ("Le Monde", "https://www.lemonde.fr/rss/une.xml"), ("RFI", "https://www.rfi.fr/fr/france/rss"),
                      ("20 Minutes", "https://www.20minutes.fr/feeds/rss-une.xml"), ("Le Figaro", "https://www.lefigaro.fr/rss/figaro_actualites.xml"),
@@ -40,7 +40,7 @@ PAYS = {
     "dz": {
         "nom": "Algérie", "etiquette": "ALGÉRIE", "fuseau": "Africa/Algiers", "langue": "fr",
         "voix_flash": "fr-FR-RemyMultilingualNeural", "voix_journal": "fr-FR-DeniseNeural",
-        "accent": (64, 201, 128), "fond": (8, 40, 32), "decor": ["algeria city", "mediterranean city coast", "sahara desert road"],
+        "accent": (64, 201, 128), "fond": (8, 40, 32), "lieux": "algeria algiers algeri", "decor": ["algiers", "algeria flag", "mediterranean sea coast", "sahara desert"],
         "national": [("TSA", "https://www.tsa-algerie.com/feed/"), ("Algérie360", "https://www.algerie360.com/feed/"),
                      ("Algérie Éco", "https://www.algerie-eco.com/feed/"), ("ObservAlgérie", "https://observalgerie.com/feed/"),
                      ("Le Jeune Indépendant", "https://www.jeune-independant.net/feed/"), ("RFI", "https://www.rfi.fr/fr/tag/alg%C3%A9rie/rss")],
@@ -48,7 +48,7 @@ PAYS = {
     "us": {
         "nom": "United States", "etiquette": "USA", "fuseau": "America/New_York", "langue": "en",
         "voix_flash": "en-US-AndrewMultilingualNeural", "voix_journal": "en-US-AvaMultilingualNeural",
-        "accent": (255, 196, 61), "fond": (18, 22, 46), "decor": ["washington dc capitol", "new york city traffic", "american flag"],
+        "accent": (255, 196, 61), "fond": (18, 22, 46), "lieux": "usa us america united states washington new york manhattan brooklyn chicago los angeles california texas miami capitol", "decor": ["washington capitol", "new york city", "american flag"],
         "national": [("NPR", "https://feeds.npr.org/1001/rss.xml"), ("NPR", "https://feeds.npr.org/1003/rss.xml"),
                      ("CBS News", "https://www.cbsnews.com/latest/rss/us"), ("ABC News", "https://abcnews.go.com/abcnews/usheadlines"),
                      ("PBS NewsHour", "https://www.pbs.org/newshour/feeds/rss/headlines"), ("NBC News", "https://feeds.nbcnews.com/nbcnews/public/news"),
@@ -159,6 +159,26 @@ def depeches(flux, heures, maxi):
 
 
 # ---------------------------------------------------------------- rédaction et contrôle
+_DERNIER = [0.0]
+
+
+def gemini(consigne, temperature):
+    """Le meilleur modèle gratuit, sans le brusquer : on patiente s'il sature au lieu de passer tout de suite à un modèle plus faible."""
+    corps = {"contents": [{"parts": [{"text": consigne}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": temperature}}
+    for attente in (0, 30, 45, 65, 90):
+        time.sleep(attente + max(0, 13 - (time.time() - _DERNIER[0])))
+        _DERNIER[0] = time.time()
+        try:
+            d = C.http("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", corps, {"x-goog-api-key": C.GEM}, timeout=240)
+            txt = "".join(q.get("text", "") for q in d["candidates"][0]["content"]["parts"] if not q.get("thought"))
+            return json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
+        except Exception as e:
+            C.log("  Gemini", str(e)[:90])
+        finally:
+            _DERNIER[0] = time.time()
+    return C.gemini(consigne, temperature)
+
+
 REGLES = """RÈGLES ABSOLUES
 - Tu n'utilises QUE les faits écrits dans les dépêches fournies. Rien de ta mémoire, aucun contexte ajouté, aucune supposition.
 - Ton neutre de journaliste d'agence : aucun avis, aucun adjectif de jugement, aucun parti pris politique, aucune ironie.
@@ -166,7 +186,8 @@ REGLES = """RÈGLES ABSOLUES
 - Jamais le nom d'un mineur, d'une victime ou d'un simple particulier. Pas de détail macabre.
 - Tu reformules entièrement : ne recopie aucune phrase des dépêches.
 - Chaque nombre est écrit en chiffres, exactement comme dans la dépêche.
-- Écarte : potins, people, horoscope, publicité, jeux, météo sans danger, faits divers sordides, tribunes et éditoriaux, sujets trop vagues."""
+- Un sujet = un seul fait. Ne réunis jamais deux faits différents dans le même sujet.
+- Écarte : crimes et violences sur des enfants, potins, people, horoscope, publicité, jeux, météo sans danger, faits divers sordides, tribunes et éditoriaux, sujets trop vagues."""
 
 
 def _bloc(deps, debut=0):
@@ -188,7 +209,7 @@ def rediger(p, genre, deps, deja, jour, combien):
 - Le 1er sujet est développé en 5 à 6 phrases. Les autres en 3 à 5 phrases. Chaque phrase fait 14 à 24 mots.
 - Regroupe TOUTES les dépêches qui parlent du même fait et utilise les détails de chacune : qui, quoi, où, quand, combien, réactions, suite attendue.
 - Une dépêche pauvre donne un sujet de 2 phrases : ne meuble jamais."""
-    s = C.gemini(f"""Tu es rédacteur en chef d'une chaîne d'information. Tu écris en {langue}.
+    s = gemini(f"""Tu es rédacteur en chef d'une chaîne d'information. Tu écris en {langue}.
 {forme}
 {REGLES}
 Sujets déjà traités dans nos dernières éditions, à ne pas reprendre sauf élément vraiment nouveau : {' ; '.join(deja[-40:]) or 'aucun'}.
@@ -223,6 +244,7 @@ def normaliser(q, langue):
     """Écriture lisible à l'écran et bien prononcée : « 91.606 » se lit sinon « 91 virgule 606 »."""
     q = re.sub(r"\s+", " ", str(q)).strip()
     if langue == "fr":
+        q = re.sub(r"\bEtat(s?)\b", r"État\1", q)
         q = re.sub(r"(?<=\d)[.\u00a0\u202f](?=\d{3}(?!\d))", " ", q)
         q = re.sub(r"\bDA\b", "dinars", q)
         q = re.sub(r"(milliards?|millions?) dinars", r"\1 de dinars", q)
@@ -266,6 +288,7 @@ def nombres_en_mots(t):
     return out
 
 
+PARTI_PRIS = re.compile(r"\b(escalad\w*|escalation|dramatiques?|spectaculaires?|heureusement|malheureusement|hélas|shocking|stunning|northern neighbor|crée un vide)\b", re.I)
 JUGEMENT = re.compile(r"\b(majeure?s?|historiques?|inédite?s?|spectaculaires?|dramatiques?|escalad\w*|heureusement|malheureusement|hélas|remarquables?|"
                       r"exceptionnel\w*|scandal\w*|polémiques?|unprecedented|historic|dramatic|escalation|shocking|controversial|massive|stunning)\b", re.I)
 
@@ -290,9 +313,12 @@ def controler(p, sujets, jour):
     bloc = "\n\n".join(f"SUJET {k}\nSource(s) :\n" + "\n".join(f"- ({d['source']}) {d['titre']} — {d['texte']}" for d in x["deps"][:4]) +
                        "\nTexte à vérifier :\n" + json.dumps({"bandeau": x["bandeau"], "phrases": x["phrases"]}, ensure_ascii=False)
                        for k, x in enumerate(sujets))
-    r = C.gemini(f"""Tu es vérificateur dans une rédaction. Pour chaque sujet, compare le texte à ses sources, mot à mot.
+    r = gemini(f"""Tu es vérificateur dans une rédaction. Pour chaque sujet, compare le texte à ses sources, mot à mot.
 Refuse ou corrige : fait absent des sources, cause ou conséquence ajoutée, nom, fonction, lieu, date ou chiffre différent, commentaire ou mise en perspective, accusation présentée comme un fait établi,
 avis ou adjectif de jugement, nom d'un mineur, d'une victime ou d'un particulier.
+Dans un conflit, chaque affirmation est attribuée à celui qui la fait.
+Une phrase vague, incomplète ou sans fait précis (« La mesure prévoit une exception. », « Il a aussi évoqué ses réformes. ») devient "".
+Un sujet qui mélange deux faits sans lien : garde seulement les phrases du fait annoncé par le bandeau, les autres deviennent "".
 Garde le même nombre de phrases quand c'est possible, la même langue, et des phrases orales. Une phrase impossible à corriger devient "".
 
 {bloc}
@@ -318,7 +344,7 @@ Réponds uniquement en JSON : [{{"sujet": 0, "verdict": "ok" | "corrige" | "reje
         gardees = []
         for q, m in zip(x["phrases"], rech):
             inconnus = (_nombres(q) | {str(n) for n in nombres_en_mots(q) if n > 12}) - permis
-            avis = [m.group(0) for m in JUGEMENT.finditer(q) if m.group(0).lower()[:6] not in bas]
+            avis = [m.group(0) for m in JUGEMENT.finditer(q) if m.group(0).lower()[:6] not in bas] + PARTI_PRIS.findall(q)
             if inconnus or avis:
                 C.log(f"  phrase retirée ({'chiffre absent de la source' if inconnus else 'jugement'} {sorted(inconnus) or avis}) : {q[:80]}")
             elif q:
@@ -556,20 +582,29 @@ def miniature(p, jour, sujets, fond, f):
 # jamais dans un sujet d'information : effets, dessins, images générées, et personnes reconnaissables (on croirait voir l'intéressé)
 INTERDIT = re.compile(r"alien|neon|fantasy|abstract|sci-?fi|futur|\b3d\b|render|animat|cartoon|generated|\bai\b|robot|loop|background|wallpaper|green ?screen|chroma|"
                       r"particle|glitch|hologra|cyberpunk|magic|horror|halloween|christmas|santa|wedding|party|dance|sexy|bikini|toy|game|"
-                      r"\b(wo)?m[ae]n\b|\bboy|\bgirl|child|\bkid|baby|portrait|\bface|model|businessm|businessw|couple|selfie|gun|weapon|blood|corpse", re.I)
-SECOURS = {"politique": ["government building", "city hall", "microphones conference"], "économie": ["bank notes", "business district", "stock market"],
+                      r"\b(wo)?m[ae]n\b|\bboy|\bgirl|child|\bkid|baby|portrait|\bface|model|businessm|businessw|couple|selfie|gun|weapon|blood|corpse|"
+                      r"\bpeople|\bperson|pedestrian|meeting|conference|presentation|speaker|politician|president|election|\bvote|interview|businesspe|\b20[12]\d\b", re.I)
+# un lieu reconnaissable d'un autre pays tromperait : on l'écarte, sauf si la recherche ou le pays de la chaîne le nomme
+AILLEURS = re.compile(r"\busa?\b|america|united states|washington|new york|manhattan|brooklyn|chicago|los angeles|california|las vegas|texas|miami|capitol|"
+                      r"canad|mexic|brazil|argentin|peru|chile|colombia|cuba|france|french|paris|marseille|\blyon|german|berlin|munich|hamburg|spain|spanish|barcelona|"
+                      r"madrid|ital|\brome|milan|venice|portug|lisbon|london|england|\buk\b|britain|british|scotland|ireland|dublin|netherland|dutch|holland|amsterdam|"
+                      r"belgi|brussels|switzerland|swiss|austria|vienna|czech|prague|poland|warsaw|hungar|budapest|roman|greece|greek|athens|turk|istanbul|russia|moscow|"
+                      r"kremlin|ukrain|india|delhi|mumbai|pakistan|bangladesh|sri lanka|china|chinese|beijing|shanghai|hong kong|taiwan|japan|tokyo|osaka|kyoto|korea|seoul|"
+                      r"vietnam|hanoi|saigon|ho chi minh|thai|bangkok|indonesia|bali\b|malaysia|kuala|singapore|philippin|australia|sydney|melbourne|new zealand|dubai|emirates|"
+                      r"qatar|saudi|egypt|cairo|moroc|marrakech|algeri|algiers|tunis|kenya|nigeria|south africa|cape town|norway|sweden|stockholm|finland|denmark|iceland", re.I)
+SECOURS = {"politique": ["government building", "city hall", "flags wind"], "économie": ["bank notes", "business district", "stock market"],
            "justice": ["courthouse", "gavel", "law books"], "santé": ["hospital corridor", "ambulance", "laboratory"], "sport": ["stadium", "football field"],
            "culture": ["theater", "museum", "library"], "société": ["city street", "train station", "crowd street"], "international": ["world map", "globe", "city skyline"],
            "environnement": ["forest", "ocean waves", "wind turbines"], "éducation": ["classroom", "school building", "library"],
-           "politics": ["capitol building", "government building"], "economy": ["bank notes", "business district", "cargo port"], "health": ["hospital corridor", "laboratory"],
+           "politics": ["capitol washington", "government building"], "economy": ["bank notes", "business district", "cargo port"], "health": ["hospital corridor", "laboratory"],
            "society": ["city street", "highway traffic"], "sports": ["stadium"], "world": ["world map", "globe", "city skyline"], "weather": ["storm clouds", "rain"]}
 _BANQUE = {}
 
 
-def _pixabay(q):
+def _pixabay(q, permis=""):
     """Vidéos filmées (pas d'animation) dont les mots-clés correspondent vraiment à la recherche."""
-    if q in _BANQUE:
-        return _BANQUE[q]
+    if (q, permis) in _BANQUE:
+        return _BANQUE[(q, permis)]
     cle, out = os.environ.get("PIXABAY_KEY"), []
     if cle:
         try:
@@ -580,17 +615,18 @@ def _pixabay(q):
                 nb = sum(1 for m in utiles if m in tags)
                 v = h["videos"].get("large") or {}
                 v = v if v.get("url") and (v.get("height") or 0) <= 2200 else h["videos"].get("medium") or {}
-                if nb and v.get("url") and not INTERDIT.search(tags):
+                ailleurs = [m.group(0).lower() for m in AILLEURS.finditer(tags) if m.group(0).lower() not in f"{q} {permis}".lower()]
+                if nb and v.get("url") and not ailleurs and not INTERDIT.search(tags):
                     out.append((-nb, len(out), h["id"], h.get("duration") or 0, v["url"]))
         except Exception as e:
             C.log("  Pixabay", str(e)[:100])
             return []
-    _BANQUE[q] = sorted(out)
-    return _BANQUE[q]
+    _BANQUE[(q, permis)] = sorted(out)
+    return _BANQUE[(q, permis)]
 
 
-def _prendre(q, f, graine, dd, deja):
-    l = [x for x in _pixabay(q) if x[2] not in deja and x[3] >= min(dd, 5)]
+def _prendre(q, f, graine, dd, deja, permis=""):
+    l = [x for x in _pixabay(q, permis) if x[2] not in deja and x[3] >= min(dd, 5)]
     if not l:
         return False
     meilleur = l[0][0]
@@ -604,13 +640,13 @@ def _prendre(q, f, graine, dd, deja):
         return False
 
 
-def visuel(mots, d, k, graine, dd, deja, decor, rubrique=""):
+def visuel(mots, d, k, graine, dd, deja, decor, rubrique="", permis=""):
     """Vidéo d'illustration générique : la recherche précise, sinon le thème de la rubrique, sinon le pays."""
     v = f"{d}/m{k}.mp4"
     mots = re.sub(r"[^\w\s]", " ", mots or "").strip()
     secours = SECOURS.get(str(rubrique).lower().strip(), []) if mots else []
     for q in dict.fromkeys([m for m in (mots, " ".join(mots.split()[:2])) if m] + secours + decor):
-        if _prendre(q, v, graine, dd, deja):
+        if _prendre(q, v, graine, dd, deja, permis):
             return v, "video"
     return None, None
 
@@ -672,7 +708,7 @@ def plan_video(src, genre, images, W, H, N, sortie, p, sens=0, ass=None, avance=
         n += 1
     tmp = sortie.replace(".mp4", ".tmp.mp4")
     C.ffmpeg("-threads", "2", *ent, "-filter_complex", f + f";[b{n}]format=yuv420p[v]", "-map", "[v]", "-an", "-frames:v", str(N), "-r", str(FPS),
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-g", "60", tmp)
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-maxrate", "7M", "-bufsize", "14M", "-g", "60", tmp)
     os.replace(tmp, sortie)
 
 
@@ -693,7 +729,7 @@ def assembler(plans, d, vid, W, H, p):
     def chercher(k):
         x = plans[k]
         time.sleep((k % 4) * 0.4)
-        return visuel(x.get("fond"), d, k, graine + 7 * k, x["N"] / FPS, deja, p["decor"], x.get("rubrique", ""))
+        return visuel(x.get("fond"), d, k, graine + 7 * k, x["N"] / FPS, deja, p["decor"], x.get("rubrique", ""), p["lieux"])
     with cf.ThreadPoolExecutor(4) as ex:
         fonds = list(ex.map(chercher, range(len(plans))))
     for x, (src, _) in zip(plans, fonds):
@@ -734,7 +770,9 @@ def preparer_texte(niche, deja, jour):
     def partie(genre, deps, combien, mini):
         """Rédige, contrôle, et recommence une fois si trop de sujets sont tombés."""
         meilleur = ({}, [])
-        for essai in range(2):
+        for essai in range(3):
+            if essai and C.temps_restant() < 900:
+                break
             s = rediger(p, genre, deps, deja, jour, combien)
             surs = controler(p, s["sujets"], jour)
             C.log(f"  {genre} : {len(s['sujets'])} sujets écrits, {len(surs)} vérifiés")
@@ -750,13 +788,13 @@ def preparer_texte(niche, deja, jour):
         C.log(f"  dépêches : {len(nat)} nationales, {len(monde)} monde")
         s, a = partie("national", nat, "9 à 11", 6)
         try:
-            _, b = partie("monde", monde, "6 à 7", 3)
+            _, b = partie("monde", monde, "6 à 7", 4)
         except Exception as e:
             C.log("  monde", str(e)[:100])
             b = []
         vus = {i for x in a for i in (d["lien"] for d in x["deps"])}
         b = [x for x in b if not vus & {d["lien"] for d in x["deps"]}]
-        if len(a) < 4 or len(a) + len(b) < 6:
+        if len(a) < 4 or len(b) < 2 or len(a) + len(b) < 7:
             raise RuntimeError("Pas assez de sujets vérifiés : édition annulée")
         return p, dict(s, sujets=a + b)
     nat = depeches(p["national"], 14, 50)
