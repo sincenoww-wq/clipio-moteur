@@ -622,7 +622,7 @@ AILLEURS = re.compile(r"\busa?\b|america|united states|washington|new york|manha
 # jolies images sans rapport avec l'info : gardées seulement si la recherche les demande
 HORS_SUJET = re.compile(r"bird|sparrow|gull|animal|insect|\bbee|butterfly|\bcats?\b|\bdogs?\b|horse|coffee|\bcup|\bmug|\btea\b|food|cook|breakfast|flower|garden|"
                         r"ferris|carousel|firework|candle|vinyl|turntable|music|guitar|snowfall|holiday|vacation|temple|monaster|castle|cathedral|church|skull|"
-                        r"skelet|\bcow|cattle|lifeguard|abandon|\bruin|urbex|cycling|bicycle|classic car|smash|piggy|comics|jellyfish", re.I)
+                        r"skelet|\bcow|cattle|lifeguard|abandon|\bruin|urbex|cycling|bicycle|classic car|smash|piggy|comics|jellyfish|aurora|carpent|woodwork|handmade", re.I)
 _SOC = ["city traffic", "city street", "train station", "highway traffic", "bridge city", "buildings aerial", "subway train"]
 _ECO = ["business district", "euro money", "container port", "skyscrapers city", "factory industry", "stock market", "warehouse", "office building"]
 _POL = ["government building", "city hall", "flags wind", "documents desk", "typing keyboard", "buildings aerial"]
