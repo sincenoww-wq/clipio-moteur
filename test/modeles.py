@@ -8,8 +8,8 @@ def http(u, d=None):
 noms = [m["name"].split("/")[-1] for m in http(B + "?pageSize=300")["models"] if "generateContent" in m.get("supportedGenerationMethods", [])]
 noms = [n for n in noms if not re.search(r"image|tts|audio|live|robotics|computer|embedding|veo|imagen|lyria|nano|research|transcri", n)]
 print(len(noms), noms, flush=True)
-for n in noms:
-    if not re.search("flash|gemma|pro", n): continue
+for n in noms * 2:
+    if not re.search("gemini-4|helium", n): continue
     t = time.time()
     try:
         d = http(f"{B}/{n}:generateContent", {"contents": [{"parts": [{"text": "Réponds en JSON : {\"ok\": true}"}]}], "generationConfig": {"responseMimeType": "application/json"}})
