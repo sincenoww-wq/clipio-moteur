@@ -15,6 +15,7 @@ import random
 import re
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -159,24 +160,39 @@ def depeches(flux, heures, maxi):
 
 
 # ---------------------------------------------------------------- rédaction et contrôle
-_DERNIER = [0.0]
+# modèles gratuits, du meilleur au plus léger : chacun a sa propre limite (environ 20 demandes par jour), on passe au suivant quand elle est atteinte
+MODELES = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-helium", "gemini-3-flash-preview",
+           "gemini-flash-lite-latest", "gemini-3.1-flash-lite"]
+_EPUISES = set()
 
 
 def gemini(consigne, temperature):
-    """Le meilleur modèle gratuit, sans le brusquer : on patiente s'il sature au lieu de passer tout de suite à un modèle plus faible."""
     corps = {"contents": [{"parts": [{"text": consigne}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": temperature}}
-    for attente in (0, 30, 45, 65, 90):
-        time.sleep(attente + max(0, 13 - (time.time() - _DERNIER[0])))
-        _DERNIER[0] = time.time()
-        try:
-            d = C.http("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent", corps, {"x-goog-api-key": C.GEM}, timeout=240)
-            txt = "".join(q.get("text", "") for q in d["candidates"][0]["content"]["parts"] if not q.get("thought"))
-            return json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
-        except Exception as e:
-            C.log("  Gemini", str(e)[:90])
-        finally:
-            _DERNIER[0] = time.time()
-    return C.gemini(consigne, temperature)
+    for passage in range(2):
+        for m in MODELES:
+            for essai in range(2):
+                if m in _EPUISES:
+                    break
+                try:
+                    d = C.http(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent", corps, {"x-goog-api-key": C.GEM}, timeout=150)
+                    txt = "".join(q.get("text", "") for q in d["candidates"][0]["content"]["parts"] if not q.get("thought"))
+                    r = json.loads(re.sub(r"^```(json)?|```$", "", txt.strip()))
+                    C.log(f"  IA : {m}")
+                    return r
+                except urllib.error.HTTPError as e:
+                    b = e.read().decode("utf8", "ignore")
+                    delai = float((re.findall(r'"retryDelay": "([\d.]+)s"', b) or ["20"])[0])
+                    if e.code == 404 or (e.code == 429 and delai > 300):
+                        _EPUISES.add(m)  # limite du jour atteinte ou modèle retiré : inutile d'insister pendant ce tour
+                    elif e.code == 429:
+                        time.sleep(min(delai + 1, 60))
+                    else:
+                        time.sleep(6)
+                except Exception as e:
+                    C.log(f"  IA {m} : {str(e)[:80]}")
+                    break
+        time.sleep(30)
+    raise RuntimeError("IA gratuite indisponible pour l'instant")
 
 
 REGLES = """RÈGLES ABSOLUES

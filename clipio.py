@@ -105,13 +105,13 @@ _MODELES = []
 def modeles():
     if _MODELES:
         return _MODELES
-    _MODELES.extend(["gemini-flash-latest", "gemini-flash-lite-latest"])
+    _MODELES.extend(["gemini-3-flash-preview", "gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-flash-latest"])  # les meilleurs sont réservés à la presse
     try:
         d = http("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", headers={"x-goog-api-key": GEM})
         for m in d.get("models", []):
             n = m["name"].split("/")[-1]
             if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in n \
-                    and not re.search(r"image|tts|audio|live|thinking", n) and n not in _MODELES:
+                    and not re.search(r"image|tts|audio|live|thinking|2\.5|omni", n) and n not in _MODELES:
                 _MODELES.append(n)
     except Exception as e:
         log("Liste des modèles :", e)
