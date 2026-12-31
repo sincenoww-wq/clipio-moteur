@@ -16,6 +16,8 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
+import presse
+
 W = os.environ["WORKER_URL"].rstrip("/")
 TOK = os.environ["SYNC_TOKEN"]
 GEM = os.environ.get("GEMINI_KEY", "")
@@ -27,7 +29,7 @@ except Exception:
     PAYLOAD = {}
 PARIS = ZoneInfo("Europe/Paris")
 DEBUT = time.time()
-BUDGET = 55 * 60          # au-delà, on ne lance plus de nouvelle fabrication
+BUDGET = 60 * 60          # au-delà, on ne lance plus de nouvelle fabrication (le tour GitHub s'arrête à 80 min)
 FONT = "DejaVu Sans"
 UA = {"User-Agent": "Mozilla/5.0 Clipio"}
 
@@ -978,6 +980,7 @@ def publier(plan):
     auj = dt.date.today().isoformat()
     clients = {}
     enfants = {n["id"] for n in plan.get("niches", []) if n.get("style") == "enfants"}
+    niches = {n["id"]: n for n in plan.get("niches", [])}
     for v in plan["a_publier"]:
         c = comptes.get(v.get("compte"))
         if not c or not c.get("token") or c.get("sature") == auj:
@@ -993,7 +996,9 @@ def publier(plan):
             yt = clients.get(c["id"]) or youtube(c)
             clients[c["id"]] = yt
             titre = v["titre"] or "Short"
-            if "#shorts" not in titre.lower() and len(titre) < 90:
+            style = (niches.get(v.get("niche")) or {}).get("style")
+            journal = presse.est_journal(style)
+            if not journal and "#shorts" not in titre.lower() and len(titre) < 90:
                 titre += " #Shorts"
             camp = campagnes.get(v.get("campagne")) or {}
             desc = v.get("description") or ""
@@ -1007,6 +1012,12 @@ def publier(plan):
                      "snippet": {"title": titre[:100], "description": (desc + "\n\n" + hashtags).strip()[:4900],
                                  "tags": tags, "categoryId": "24", "defaultLanguage": "fr"},
                      "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": v.get("niche") in enfants}}
+            quand = None
+            if presse.est_presse(style):
+                corps["snippet"].update(categoryId="25", defaultLanguage=presse.pays_de(style)["langue"], defaultAudioLanguage=presse.pays_de(style)["langue"])
+                quand = presse.heure_publication(style)
+                if quand:  # journal prêt en avance : YouTube le met en ligne tout seul à l'heure dite
+                    corps["status"].update(privacyStatus="private", publishAt=quand.strftime("%Y-%m-%dT%H:%M:%SZ"))
             try:
                 r = yt.videos().insert(part="snippet,status,paidProductPlacementDetails", body=corps,
                                        media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
@@ -1016,9 +1027,16 @@ def publier(plan):
                 corps.pop("paidProductPlacementDetails", None)  # champ refusé : on publie sans
                 r = yt.videos().insert(part="snippet,status", body=corps,
                                        media_body=MediaFileUpload(f, chunksize=-1, resumable=True, mimetype="video/mp4")).execute()
-            url = f"https://youtube.com/shorts/{r['id']}"
+            url = f"https://www.youtube.com/watch?v={r['id']}" if journal else f"https://youtube.com/shorts/{r['id']}"
             maj("c_videos", v["id"], statut="publie", ext_id=r["id"], url_pub=url,
-                publie=dt.datetime.now(dt.timezone.utc).isoformat(), erreur=None)
+                publie=(quand or dt.datetime.now(dt.timezone.utc)).isoformat(), erreur=None)
+            if journal and v.get("mini_url"):
+                try:  # miniature maison (demande une chaîne au téléphone vérifié)
+                    m = f"/tmp/mini-{v['id']}.jpg"
+                    open(m, "wb").write(http(v["mini_url"], timeout=60, brut=True))
+                    yt.thumbnails().set(videoId=r["id"], media_body=MediaFileUpload(m, mimetype="image/jpeg")).execute()
+                except Exception as e:
+                    log("  miniature refusée :", str(e)[:120])
             if v.get("campagne"):
                 notifier_soumission(v, camp, url)
             c["faits"] = int(c.get("faits") or 0) + 1
@@ -1084,16 +1102,26 @@ def main():
     planning = Planning(plan)
     pilote = plan["reglages"].get("pilote", "1") == "1"
     manuel = EVENT != "schedule"
-    etape("radar", "Recherche des campagnes payées")
-    try:
-        radar(plan)
-        etape("sources", "Préparation des campagnes et des sources")
-        preparer_campagnes(plan)
-        plan = api("/api/r/plan")
-        planning = Planning(plan)
-    except Exception as e:
-        log("radar / campagnes :", str(e)[:200])
+    if plan["reglages"].get("campagnes", "1") == "1" or PAYLOAD.get("radar"):
+        etape("radar", "Recherche des campagnes payées")
+        try:
+            radar(plan)
+            etape("sources", "Préparation des campagnes et des sources")
+            preparer_campagnes(plan)
+            plan = api("/api/r/plan")
+            planning = Planning(plan)
+        except Exception as e:
+            log("radar / campagnes :", str(e)[:200])
     log(f"Tour Clipio — {len(plan['niches'])} niches, {len(plan['sources'])} sources, {len(plan['a_publier'])} à publier")
+
+    # 0. presse par pays et journaux du soir : en premier, l'info n'attend pas
+    cible = PAYLOAD.get("niche")
+    if (pilote or manuel) and not PAYLOAD.get("sources") and not PAYLOAD.get("radar"):
+        if not cible or any(n["id"] == cible and presse.est_presse(n.get("style")) for n in plan["niches"]):
+            try:
+                presse.tour(sys.modules[__name__], plan, planning, cible)
+            except Exception as e:
+                log("presse :", str(e)[:300])
 
     # 1. sources des campagnes
     for src in plan["sources"]:
@@ -1115,7 +1143,7 @@ def main():
         file = []
         cible = PAYLOAD.get("niche")
         for n in plan["niches"]:
-            if cible and n["id"] != cible:
+            if (cible and n["id"] != cible) or presse.est_presse(n.get("style")):
                 continue
             reste = int(PAYLOAD.get("nb") or 0) if cible else int(n.get("par_jour") or 0) - fait.get(n["id"], 0)
             if (PAYLOAD.get("sources") or PAYLOAD.get("radar")) and not cible:
