@@ -1,1 +1,1 @@
-python3 test/foot.py
+python3 test/repet.py
