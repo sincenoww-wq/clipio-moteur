@@ -1,1 +1,1 @@
-python3 test/essai.py presse_us
+python3 test/foot.py
