@@ -240,15 +240,16 @@ def sous_titres(mots, chemin, accroche="", couleur="&H0000E5FF&", par=3, bas=Fal
         lignes.append(f"Dialogue: 1,{ass_temps(0)},{ass_temps(2.8)},Accroche,,0,0,0,,{{\\fad(120,200)}}{acc}")
     groupes, g = [], []
     for w in mots:  # 3 mots max et ~16 caractères par ligne pour ne jamais déborder
-        if g and (len(g) >= par or sum(len(x[2]) + 1 for x in g) + len(w[2]) > 16):
+        if g and (len(g) >= par or sum(len(x[2]) + 1 for x in g) + len(w[2]) > 16 or w[0] - g[-1][1] > 0.2):  # une pause = nouvelle phrase
             groupes.append(g)
             g = []
         g.append(w)
     if g:
         groupes.append(g)
-    for g in groupes:
+    for n, g in enumerate(groupes):
+        suite = groupes[n + 1][0][0] if n + 1 < len(groupes) else 10 ** 6  # jamais deux lignes affichées ensemble
         for k, (d, f, _) in enumerate(g):
-            fin = g[k + 1][0] if k + 1 < len(g) else max(f, d + 0.25)
+            fin = g[k + 1][0] if k + 1 < len(g) else min(max(f, d + 0.25), suite)
             txt = []
             for j, (_, _, m) in enumerate(g):
                 m = ass_echap(m.upper())
