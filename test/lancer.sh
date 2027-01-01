@@ -1,1 +1,1 @@
-python3 test/repet.py
+python3 test/plans.py

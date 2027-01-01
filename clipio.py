@@ -240,15 +240,16 @@ def sous_titres(mots, chemin, accroche="", couleur="&H0000E5FF&", par=3, bas=Fal
         lignes.append(f"Dialogue: 1,{ass_temps(0)},{ass_temps(2.8)},Accroche,,0,0,0,,{{\\fad(120,200)}}{acc}")
     groupes, g = [], []
     for w in mots:  # 3 mots max et ~16 caractères par ligne pour ne jamais déborder
-        if g and (len(g) >= par or sum(len(x[2]) + 1 for x in g) + len(w[2]) > 16):
+        if g and (len(g) >= par or sum(len(x[2]) + 1 for x in g) + len(w[2]) > 16 or w[0] - g[-1][1] > 0.2):  # une pause = nouvelle phrase
             groupes.append(g)
             g = []
         g.append(w)
     if g:
         groupes.append(g)
-    for g in groupes:
+    for n, g in enumerate(groupes):
+        suite = groupes[n + 1][0][0] if n + 1 < len(groupes) else 10 ** 6  # jamais deux lignes affichées ensemble
         for k, (d, f, _) in enumerate(g):
-            fin = g[k + 1][0] if k + 1 < len(g) else max(f, d + 0.25)
+            fin = g[k + 1][0] if k + 1 < len(g) else min(max(f, d + 0.25), suite)
             txt = []
             for j, (_, _, m) in enumerate(g):
                 m = ass_echap(m.upper())
@@ -359,7 +360,7 @@ MATCHS RÉELS à raconter, tous, dans une seule vidéo « tour des résultats »
 Tu ne connais RIEN d'autre que ces scores. Interdit d'inventer ou de sous-entendre : buteur, minute, possession, occasions, domination, ambiance, blessure, entraîneur, classement, course au titre, série en cours.
 Ce que tu peux dire : le score, qui recevait, qui s'est imposé ou a fait match nul, l'écart, le nombre total de buts, la plus large victoire de la liste, et une question au public.
 """
-    fenetre = anciens[-10:] if style == "rappel" else [] if foot else anciens[-150:]
+    fenetre = anciens[-20:] if style == "rappel" else [] if foot else anciens[-150:]
     refus = []
     for essai in range(4):
         consigne = f"""Tu écris des vidéos verticales courtes (YouTube Shorts / TikTok) en {('français' if niche.get('langue', 'fr') == 'fr' else niche['langue'])} qui font des millions de vues.
@@ -618,9 +619,65 @@ def image_pixabay(mots, f, graine):
         return False
 
 
-def media(prompt, mots, d, k, graine, dd, deja):
-    """Renvoie (chemin, 'video'|'image') ou (None, None)."""
+# plans de secours dans le thème de la chaîne, quand la banque n'a rien qui corresponde vraiment à la phrase
+_FOOT = ["soccer stadium", "soccer goal", "soccer ball", "soccer field", "soccer match", "soccer player", "football stadium", "football field", "football goal",
+         "stadium lights", "soccer training", "football match", "soccer team", "football player"]
+DECORS = {
+    "resume-foot": _FOOT, "football": _FOOT,
+    "ko": ["boxing ring", "boxing gloves", "boxing training", "boxer", "punching bag", "martial arts", "kickboxing", "boxing"],
+    "trading": ["stock market", "trading chart", "bitcoin", "money cash", "euro money", "financial chart", "coins money", "dollar money", "laptop chart"],
+    "business": ["office building", "money cash", "business district", "factory industry", "typing laptop", "city night", "skyscrapers city", "warehouse"],
+    "gaming": ["video game", "gamer", "gaming keyboard", "game controller", "joystick", "gaming computer", "arcade game"],
+    "ia": ["robot", "artificial intelligence", "data center", "computer code", "technology computer", "circuit board", "laptop typing"],
+    "islam": ["mosque", "sunrise", "sunset sea", "mountains clouds", "candle light", "desert dunes", "forest light", "calm lake"],
+}
+_BANQUE = {}
+
+
+def video_precise(q, f, graine, dd, deja, niche=""):
+    """Pixabay, mais seulement les vidéos dont les mots-clés contiennent tous les mots cherchés (fini le paon pour « Fulham »)."""
+    cle, foot = os.environ.get("PIXABAY_KEY"), niche in ("resume-foot", "football")
+    utiles = [m.lower().rstrip("s") for m in re.findall(r"\w+", q) if len(m) > 2]
+    if not cle or not utiles:
+        return False
+    try:
+        if (q, niche) not in _BANQUE:
+            hits = http("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
+                {"key": cle, "q": q[:90], "safesearch": "true", "per_page": 80}), timeout=40).get("hits") or []
+            non = r"green ?screen|chroma|alpha|transparent|overlay" + ("" if ENFANT else "|animation|cartoon")
+            if foot:  # le football américain n'est pas du foot
+                non += r"|american football|\bnfl\b|helmet|quarterback|touchdown|rugby|baseball|cricket|basket"
+            if niche == "resume-foot":  # un maillot ou un drapeau d'un autre pays ferait croire à un autre match
+                non += r"|\bflag|world ?cup|fifa|" + presse.AILLEURS.pattern
+            _BANQUE[(q, niche)] = [h for h in hits if all(re.search(r"\b" + re.escape(m), (h.get("tags") or "").lower()) for m in utiles)
+                                   and not re.search(non, (h.get("tags") or "").lower())]
+        l = [h for h in _BANQUE[(q, niche)] if h["id"] not in deja and h.get("duration", 0) >= min(dd, 5)]
+        if not l:
+            return False
+        h = random.Random(graine).choice(l[:10])
+        v = h["videos"].get("medium") or h["videos"].get("large") or h["videos"].get("small") or {}
+        if not v.get("url"):
+            return False
+        open(f, "wb").write(http(v["url"], timeout=120, brut=True))
+        deja.add(h["id"])
+        return True
+    except Exception as e:
+        log("vidéo Pixabay", str(e)[:120])
+        return False
+
+
+def media(prompt, mots, d, k, graine, dd, deja, niche=""):
+    """Renvoie (chemin, 'video'|'image') ou (None, None) : la recherche exacte, puis le thème de la chaîne, puis ce qui s'en approche."""
     v = f"{d}/m{k}.mp4"
+    decor = list(DECORS.get(niche, []))
+    random.Random(graine).shuffle(decor)
+    precis = [] if niche == "resume-foot" else [mots]  # résumé de foot : uniquement des images de foot
+    for q in precis:
+        if video_precise(q, v, graine, dd, deja, niche) or video_pexels(q, v, graine, dd, deja):
+            return v, "video"
+    for q in decor:
+        if video_precise(q, v, graine, dd, deja, niche):
+            return v, "video"
     if video_pixabay(mots, v, graine, dd, deja) or video_pexels(mots, v, graine, dd, deja):
         return v, "video"
     i = f"{d}/i{k}.jpg"
@@ -653,7 +710,7 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
     graine = random.randint(1, 10 ** 6)
     medias, deja_v = [], set()
     for k, pr in enumerate(s["images"]):  # une par une : les banques d'images limitent les rafales
-        medias.append(media(pr, s["recherches"][k], d, k, graine + k * 7, morceaux[k][1], deja_v))
+        medias.append(media(pr, s["recherches"][k], d, k, graine + k * 7, morceaux[k][1], deja_v, niche["id"]))
         time.sleep(1)
     ok = [m[0] is not None for m in medias]
     log(f"  visuels : {sum(ok)}/{len(ok)} ({sum(1 for m in medias if m[1] == 'video')} vidéos)")
