@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import unicodedata
+import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -263,28 +265,80 @@ STYLES = {
     "rappel": "un rappel calme, inspirant et bienveillant qui touche le cœur",
     "explication": "une explication claire et neutre, comme un prof génial qui simplifie",
     "enfants": "une mini-histoire douce et joyeuse pour les tout-petits (2-6 ans) avec un petit animal mignon pour héros, des mots très simples et une petite leçon gentille (partager, dire merci, avoir du courage), sans peur ni violence",
-    "actu_foot": "un résumé dynamique des derniers matchs de foot comme un journaliste sportif survolté : scores, surprise, enjeu",
+    "actu_foot": "un tour rapide et rythmé des résultats d'une journée de championnat, score après score, avec les plus larges victoires",
 }
 
 LIGUES = {"4334": "Ligue 1", "4328": "Premier League", "4335": "Liga", "4332": "Serie A", "4331": "Bundesliga", "4480": "Ligue des champions"}
 
 
 def resultats_foot():
-    """Derniers résultats réels (TheSportsDB, gratuit et sans inscription)."""
-    lignes, limite = [], (dt.date.today() - dt.timedelta(days=6)).isoformat()
-    for lid, nom in LIGUES.items():
-        for cle in ("3", "123"):
+    """Journées complètes récentes (TheSportsDB, gratuit). « eventspastleague » ne donne que le dernier match : il sert à trouver la journée."""
+    out, limite = [], (dt.date.today() - dt.timedelta(days=6)).isoformat()
+
+    def lire(chemin):
+        for essai in range(3):
+            time.sleep(2.2)  # la formule gratuite limite les rafales
             try:
-                d = http(f"https://www.thesportsdb.com/api/v1/json/{cle}/eventspastleague.php?id={lid}", timeout=30)
-                evs = d.get("events") or []
-                for e in evs:
-                    if (e.get("dateEvent") or "") >= limite and e.get("intHomeScore") not in (None, ""):
-                        lignes.append(f"{nom} ({e['dateEvent']}) : {e['strHomeTeam']} {e['intHomeScore']}-{e['intAwayScore']} {e['strAwayTeam']}")
-                break
-            except Exception as ex:
-                log("résultats", nom, str(ex)[:80])
-        time.sleep(1)
-    return lignes
+                return http("https://www.thesportsdb.com/api/v1/json/123/" + chemin, timeout=30).get("events") or []
+            except urllib.error.HTTPError as e:
+                if e.code != 429:
+                    raise
+                time.sleep(20)
+        return []
+    for lid, nom in LIGUES.items():
+        try:
+            der = lire(f"eventspastleague.php?id={lid}")
+            if not der or (der[0].get("dateEvent") or "") < limite:
+                continue
+            e0 = der[0]
+            evs = lire(f"eventsround.php?id={lid}&r={e0['intRound']}&s={e0['strSeason']}") or der
+            for e in evs:
+                if (e.get("dateEvent") or "") >= limite and e.get("intHomeScore") not in (None, "") and e.get("intAwayScore") not in (None, ""):
+                    out.append({"ligue": nom, "journee": e.get("intRound"), "date": e["dateEvent"], "dom": e["strHomeTeam"], "ext": e["strAwayTeam"],
+                                "bd": int(e["intHomeScore"]), "be": int(e["intAwayScore"]), "cle": f"{e['strHomeTeam']}|{e['strAwayTeam']}"})
+        except Exception as ex:
+            log("résultats", nom, str(ex)[:80])
+    return out
+
+
+def choisir_matchs(res, faits):
+    """Jusqu'à 5 matchs jamais racontés, du même championnat si possible, les plus spectaculaires d'abord."""
+    neufs = [m for m in res if m["cle"] not in faits]
+    par = {}
+    for m in neufs:
+        par.setdefault(m["ligue"], []).append(m)
+    lot = max(par.values(), key=len) if par else []
+    if len(lot) < 3:
+        lot = neufs
+    if len(lot) < 3:
+        raise PasDeNouveau("pas assez de nouveaux matchs")
+    return sorted(lot, key=lambda m: (m["bd"] + m["be"] + 2 * abs(m["bd"] - m["be"]), m["date"]), reverse=True)[:5]
+
+
+# ---------------------------------------------------------------- mémoire des sujets : jamais deux fois la même vidéo
+class PasDeNouveau(Exception):
+    pass
+
+
+MEMOIRE = {"sujets": {}, "matchs": [], "pause": {}}
+VIDES = set("""les des une aux par pour dans sur avec sans que qui est son ses leur plus tout tous comment pourquoi histoire incroyable incroyables secret secrets
+insolite insolites fous folles faits trois cinq the and trading football foot boxe mma ufc jeu jeux video intelligence artificielle combat combattant record records""".split())
+
+
+def mots_cles(t):
+    t = unicodedata.normalize("NFD", str(t).lower())
+    t = "".join(c for c in t if unicodedata.category(c) != "Mn")
+    return {m for m in re.findall(r"[a-z0-9]+", t) if (len(m) > 2 or m.isdigit() or re.fullmatch("[ivx]+", m)) and m not in VIDES}
+
+
+def deja_fait(cle, sujet, anciens):
+    """Le nom central (marque, personne, jeu, notion) est déjà dans un ancien sujet, ou les deux sujets se ressemblent trop."""
+    k, t = mots_cles(cle), mots_cles(sujet)
+    for a in anciens:
+        m = mots_cles(a)
+        if (k and k <= m) or (t and m and len(t & m) / len(t | m) > 0.6):
+            return a
+    return None
 
 
 ENF = """- Public : jeunes enfants. Phrases de 5 à 10 mots, voix de conteur tendre. Pas d'appel à s'abonner ni à commenter (interdit pour les vidéos enfants) : termine par une petite morale.
@@ -293,39 +347,76 @@ ENF = """- Public : jeunes enfants. Phrases de 5 à 10 mots, voix de conteur ten
 
 
 def script_ia(niche, deja):
-    infos = ""
-    if niche.get("style") == "actu_foot":
-        res = resultats_foot()
-        if not res:
-            raise RuntimeError("Aucun résultat de match récent trouvé")
-        infos = ("\nRésultats RÉELS des derniers jours (utilise uniquement ces scores, n'invente aucun score, buteur ni détail ; "
-                 "choisis un angle : le match choc, la grosse surprise ou le tour d'un championnat) :\n" + "\n".join(res[:60]) + "\n")
-    consigne = f"""Tu écris des vidéos verticales courtes (YouTube Shorts / TikTok) en {('français' if niche.get('langue', 'fr') == 'fr' else niche['langue'])} qui font des millions de vues.
+    style, foot = niche.get("style"), niche.get("style") == "actu_foot"
+    infos, matchs, lignes = "", [], ""
+    anciens = MEMOIRE["sujets"].get(niche["id"]) or list(reversed(deja))
+    if foot:
+        matchs = choisir_matchs(resultats_foot(), set(MEMOIRE["matchs"]))
+        lignes = "\n".join(f"- {m['ligue']}, journée {m['journee']}, {m['date']} : {m['dom']} {m['bd']} - {m['be']} {m['ext']} (à domicile : {m['dom']})" for m in matchs)
+        infos = f"""
+MATCHS RÉELS à raconter, tous, dans une seule vidéo « tour des résultats » :
+{lignes}
+Tu ne connais RIEN d'autre que ces scores. Interdit d'inventer ou de sous-entendre : buteur, minute, possession, occasions, domination, ambiance, blessure, entraîneur, classement, course au titre, série en cours.
+Ce que tu peux dire : le score, qui recevait, qui s'est imposé ou a fait match nul, l'écart, le nombre total de buts, la plus large victoire de la liste, et une question au public.
+"""
+    fenetre = anciens[-20:] if style == "rappel" else [] if foot else anciens[-150:]
+    refus = []
+    for essai in range(4):
+        consigne = f"""Tu écris des vidéos verticales courtes (YouTube Shorts / TikTok) en {('français' if niche.get('langue', 'fr') == 'fr' else niche['langue'])} qui font des millions de vues.
 Thème de la chaîne : {niche['theme']}
-Format : {STYLES.get(niche.get('style'), STYLES['faits'])}.
-Sujets déjà traités (n'en reprends aucun) : {'; '.join(deja[:40]) or 'aucun'}.
+Format : {STYLES.get(style, STYLES['faits'])}.
+Sujets déjà traités, INTERDITS même sous un autre angle ou un autre titre : {'; '.join(reversed(fenetre)) or 'aucun'}.
+{('Tu viens de proposer ces sujets, refusés car déjà faits : ' + '; '.join(refus) + '. Change complètement de personne, de marque, de jeu ou de notion.') if refus else ''}
 {infos}
 Règles :
 - 1re phrase = accroche choc qui donne envie de rester (question, chiffre fou, promesse).
-- 8 à 10 phrases courtes, 110 à 140 mots au total (environ 45 secondes à l'oral), ton oral et vivant, tutoiement.
+- {'7 à 9 phrases courtes, 90 à 120 mots' if foot else '8 à 10 phrases courtes, 110 à 140 mots'} au total, ton oral et vivant, tutoiement.
 - Dernière phrase = appel à s'abonner ou à commenter, naturel.
 - Aucune information inventée, aucune citation inventée, rien de choquant ni de trompeur.
+{"" if foot or style in ("rappel", "enfants") else "- Une histoire vraie se raconte avec ses vrais noms (personne, marque, jeu, événement) et sa date. Interdit : « un combattant », « un homme », « une entreprise » sans nom. Si tu n'es pas sûr des noms et des faits, choisis une autre histoire que tu connais avec certitude."}
 - Pour chaque phrase, un prompt d'image en anglais très visuel (sujet, décor, lumière), sans texte dans l'image, sans personne célèbre réelle.
-{ENF if niche.get("style") == "enfants" else ""}
+{ENF if style == "enfants" else ""}
 Réponds uniquement en JSON :
-{{"sujet": "...", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
+{{"cle": "le nom précis au centre du sujet, 1 à 4 mots : la personne, la marque, le combat, le jeu ou la notion (ex : FedEx, Zelda Majora's Mask, biais d'ancrage)",
+"sujet": "le sujet en une phrase courte, avec les noms propres", "titre": "titre YouTube accrocheur de 70 caractères max avec 1 emoji",
 "accroche": "4 à 6 mots en haut de l'écran", "phrases": ["..."], "images": ["..."],
 "recherches": ["pour chaque phrase, 1 à 3 mots-clés en anglais simples et concrets pour trouver une vidéo ou photo d'illustration (ex: octopus ocean, stadium crowd, money cash)"],
 "description": "2 phrases engageantes pour la description", "hashtags": ["#shorts", "...5 à 8 hashtags"]}}"""
-    s = gemini(consigne)
-    if not s.get("phrases"):
-        raise RuntimeError("Script vide")
+        s = gemini(consigne)
+        if not s.get("phrases"):
+            raise RuntimeError("Script vide")
+        double = None if foot else deja_fait(s.get("cle", ""), s.get("sujet", ""), fenetre)
+        if not double:
+            break
+        log(f"  sujet déjà fait, on en cherche un autre : {s.get('cle')} (voir « {double[:60]} »)")
+        refus.append(f"{s.get('cle')} ({s.get('sujet')})")
+    else:
+        raise PasDeNouveau("4 propositions déjà faites")
+    if foot:
+        s = corriger_foot(s, lignes)
+        s["matchs"] = [m["cle"] for m in matchs]
     s["images"] = (s.get("images") or [])[:len(s["phrases"])]
     while len(s["images"]) < len(s["phrases"]):
         s["images"].append(niche["theme"][:80])
     s["recherches"] = (s.get("recherches") or [])[:len(s["phrases"])]
     while len(s["recherches"]) < len(s["phrases"]):
         s["recherches"].append(" ".join(s["images"][len(s["recherches"])].split()[:3]))
+    return s
+
+
+def corriger_foot(s, lignes):
+    """Relecture : chaque phrase doit se déduire des scores, rien de plus."""
+    r = gemini(f"""Tu vérifies un texte sur des résultats de football. Les SEULS faits connus :
+{lignes}
+
+Texte : {json.dumps({k: s.get(k) for k in ("titre", "accroche", "phrases", "description")}, ensure_ascii=False)}
+
+Réécris chaque phrase qui contient un score faux, une équipe inversée (domicile / extérieur, gagnant / perdant) ou quoi que ce soit qui ne se déduit pas de ces scores :
+déroulé du match, possession, occasions, ambiance, buteur, minute, joueur, entraîneur, classement, titre, maintien, série, « habitude », « champion en titre ».
+Garde le même nombre de phrases, le ton oral et le tutoiement. Les phrases déjà exactes restent telles quelles.
+Réponds uniquement en JSON : {{"titre": "70 caractères max avec 1 emoji", "accroche": "4 à 6 mots", "phrases": ["..."], "description": "..."}}""", 0.1)
+    if isinstance(r, dict) and len(r.get("phrases") or []) == len(s["phrases"]):
+        s.update({k: r[k] for k in ("titre", "accroche", "phrases", "description") if r.get(k)})
     return s
 
 
@@ -630,6 +721,10 @@ def fabriquer_ia(niche, compte, planning, deja, vid):
         statut="pret" if connecte else "manuel", prevu=planning.creneau(compte) if connecte else None, erreur=None,
         cree=dt.datetime.now(dt.timezone.utc).isoformat())
     subprocess.run(["rm", "-rf", d])
+    MEMOIRE["sujets"].setdefault(niche["id"], []).append(f"{s.get('cle', '')} : {s.get('sujet', '')}"[:160])
+    MEMOIRE["sujets"][niche["id"]] = MEMOIRE["sujets"][niche["id"]][-200:]
+    MEMOIRE["matchs"] = (MEMOIRE["matchs"] + s.get("matchs", []))[-300:]
+    maj("c_reglages", "memoire", valeur=json.dumps(MEMOIRE, ensure_ascii=False))
     return s.get("titre")
 
 
@@ -1148,10 +1243,17 @@ def main():
         titres = {}
         for t in plan.get("titres", []):
             titres.setdefault(t["niche"], []).append(t["titre"] or "")
+        try:
+            MEMOIRE.update(json.loads(plan["reglages"].get("memoire") or "{}"))
+        except Exception as e:
+            log("mémoire illisible :", e)
         file = []
         cible = PAYLOAD.get("niche")
+        maintenant = dt.datetime.now(dt.timezone.utc).isoformat()
         for n in plan["niches"]:
             if (cible and n["id"] != cible) or presse.est_presse(n.get("style")):
+                continue
+            if not cible and MEMOIRE["pause"].get(n["id"], "") > maintenant:
                 continue
             reste = int(PAYLOAD.get("nb") or 0) if cible else int(n.get("par_jour") or 0) - fait.get(n["id"], 0)
             if (PAYLOAD.get("sources") or PAYLOAD.get("radar")) and not cible:
@@ -1162,6 +1264,8 @@ def main():
         for n in file[:maxi]:
             if temps_restant() < 240:
                 break
+            if not cible and MEMOIRE["pause"].get(n["id"], "") > maintenant:
+                continue
             compte = planning.choisir(json.loads(n.get("comptes") or "[]"))
             if not compte:
                 log(f"Niche {n['nom']} : aucun compte associé")
@@ -1172,6 +1276,10 @@ def main():
             try:
                 t = fabriquer_ia(n, compte, planning, titres.get(n["id"], []), vid)
                 titres.setdefault(n["id"], []).insert(0, t or "")
+            except PasDeNouveau as e:  # rien de neuf à raconter : on attend au lieu de se répéter
+                log(f"  {n['nom']} : {e}, nouvel essai dans 6 h")
+                MEMOIRE["pause"][n["id"]] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=6)).isoformat()
+                maj("c_reglages", "memoire", valeur=json.dumps(MEMOIRE, ensure_ascii=False))
             except Exception as e:
                 log("  échec :", e)
                 maj("c_videos", vid, type="ia", niche=n["id"], compte=compte, statut="erreur", erreur=str(e)[:300],
