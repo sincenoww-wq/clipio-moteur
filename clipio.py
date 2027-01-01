@@ -374,7 +374,7 @@ Règles :
 - {'7 à 9 phrases courtes, 90 à 120 mots' if foot else '8 à 10 phrases courtes, 110 à 140 mots'} au total, ton oral et vivant, tutoiement.
 - Dernière phrase = appel à s'abonner ou à commenter, naturel.
 - Aucune information inventée, aucune citation inventée, rien de choquant ni de trompeur.
-{"" if foot or style in ("rappel", "enfants") else "- Une histoire vraie se raconte avec ses vrais noms (personne, marque, jeu, événement) et sa date. Interdit : « un combattant », « un homme », « une entreprise » sans nom. Si tu n'es pas sûr des noms et des faits, choisis une autre histoire que tu connais avec certitude."}
+{"" if foot or style in ("rappel", "enfants") else "- Une histoire vraie se raconte avec ses vrais noms (personne, marque, jeu, événement) et sa date. Interdit : « un combattant », « un homme », « une entreprise » sans nom. Si tu n'es pas sûr des noms et des faits, choisis une autre histoire que tu connais avec certitude. N'écris un chiffre précis (spectateurs, somme, poids, durée, nombre de coups, date) que si tu en es certain : sinon raconte sans le chiffre."}
 - Pour chaque phrase, un prompt d'image en anglais très visuel (sujet, décor, lumière), sans texte dans l'image, sans personne célèbre réelle.
 {ENF if style == "enfants" else ""}
 Réponds uniquement en JSON :
