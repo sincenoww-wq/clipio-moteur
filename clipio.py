@@ -71,6 +71,14 @@ def api(chemin, data=None):
     return http(W + chemin, data, {"Authorization": f"Bearer {TOK}"}, timeout=60)
 
 
+def lire_plan():
+    plan = api("/api/r/plan")
+    for n in plan["niches"]:  # le tableau de bord ne connaît pas les formats presse : on les déduit du nom, même après une modification
+        if re.fullmatch(r"(presse|journal)-(fr|dz|us)", n["id"]):
+            n["style"] = n["id"].replace("-", "_")
+    return plan
+
+
 def maj(table, id_, **champs):
     try:
         api("/api/r/maj", {"lignes": [{"table": table, "id": id_, "champs": champs}]})
@@ -1098,7 +1106,7 @@ def stats(plan):
 
 # ---------------------------------------------------------------- tour complet
 def main():
-    plan = api("/api/r/plan")
+    plan = lire_plan()
     planning = Planning(plan)
     pilote = plan["reglages"].get("pilote", "1") == "1"
     manuel = EVENT != "schedule"
@@ -1108,7 +1116,7 @@ def main():
             radar(plan)
             etape("sources", "Préparation des campagnes et des sources")
             preparer_campagnes(plan)
-            plan = api("/api/r/plan")
+            plan = lire_plan()
             planning = Planning(plan)
         except Exception as e:
             log("radar / campagnes :", str(e)[:200])
@@ -1170,7 +1178,7 @@ def main():
                     titre=f"Échec {n['nom']}", cree=dt.datetime.now(dt.timezone.utc).isoformat())
 
     # 3. vidéos en attente d'une chaîne connectée : on les programme dès que la connexion arrive
-    plan = api("/api/r/plan")
+    plan = lire_plan()
     planning = Planning(plan)
     lignes = []
     for v in plan.get("manuels", []):
@@ -1183,7 +1191,7 @@ def main():
         api("/api/r/maj", {"lignes": lignes})
         log(f"{len(lignes)} vidéo(s) en attente programmée(s)")
     # 4. publication + 5. vues
-    plan = api("/api/r/plan")
+    plan = lire_plan()
     etape("publication", f"{len(plan.get('a_publier', []))} vidéo(s) à l'heure")
     publier(plan)
     etape("stats", "Mise à jour des vues")

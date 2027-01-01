@@ -855,6 +855,12 @@ def preparer_texte(niche, deja, jour):
     return p, dict(s, sujets=a[:3])
 
 
+def voix_de(niche, p, cle):
+    """La voix choisie dans le tableau de bord, sauf si elle parle une autre langue (ou si c'est la voix mise par défaut)."""
+    v = niche.get("voix") or ""
+    return v if v.startswith(p["langue"] + "-") and v != "fr-FR-HenriNeural" else p[cle]
+
+
 def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
     """Fabrique l'édition et renvoie (fiche pour c_videos, fichiers, titres traités)."""
     C.ENFANT = False
@@ -867,7 +873,7 @@ def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
     W, H = (1920, 1080) if journal else (1080, 1920)
     voile(W, H, f"{d}/voile.png", (260, 190) if journal else (900, 215), (520, 170) if journal else (900, 150))
     if journal:
-        base = dict(voix=niche.get("voix") or p["voix_journal"], vitesse="+4%")
+        base = dict(voix=voix_de(niche, p, "voix_journal"), vitesse="+4%")
         tetes = [x["bandeau"] for x in ([x for x in sujets if x["zone"] == "national"][:3] + [x for x in sujets if x["zone"] == "monde"][:1])]
         carte_titres(p, jour, tetes, None, f"{d}/t.png")
         bonsoir = (f"Bonsoir, nous sommes le {date_longue(jour, 'fr')}. Voici les titres de votre journal." if lg == "fr"
@@ -892,7 +898,7 @@ def fabriquer(niche, compte, vid, deja, edition, jour, dossier=None):
                  else "That's the news tonight. Subscribe to get it every evening. Good night.")
         plans.append(dict(base, texte=adieu, pause=0.9, fond=p["decor"][0], images=[f"{d}/fin.png"]))
     else:
-        base = dict(voix=niche.get("voix") or p["voix_flash"], vitesse="+8%", st=True)
+        base = dict(voix=voix_de(niche, p, "voix_flash"), vitesse="+8%", st=True)
         for k, x in enumerate(sujets):
             carte_flash(p, x, k, len(sujets), edition, jour, f"{d}/f{k}.png", f"{d}/c{k}.png")
             for i, q in enumerate(x["phrases"]):
